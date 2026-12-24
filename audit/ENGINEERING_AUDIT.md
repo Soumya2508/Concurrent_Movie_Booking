@@ -1,0 +1,344 @@
+# Engineering Audit — Concurrent Movie Booking
+
+One consolidated record. Every result below was produced by running code against real
+PostgreSQL 16 and Redis 7. Nothing has been fixed yet; the failing tests live in
+`tests/audit/` and stay there as regressions.
+
+**Status:** Rounds 1–2 complete. **Groups A, B and C remediated and verified.**
+Group D (payment lifecycle) design pending review — see `GROUP_D_DESIGN.md`.
+Post-acceptance checks 1–6 complete; two new findings (F-12, F-13) recorded below.
+
+---
+
+## 1. Severity summary
+
+| ID | Finding | Severity | State |
+|---|---|---|---|
+| **F-07** | One request can hold an **entire auditorium** (seat-count cap bypass) | **P1** | **FIXED** |
+| F-01 | Payment failure wedges the reservation; retry impossible, customer refunded instead of booked | P1 | Group D |
+| F-03 | No `lock_timeout` / `statement_timeout` / `idle_in_transaction_session_timeout` | P1 | **FIXED** |
+| F-04 | `IN_PROGRESS` idempotency records stranded forever after a hard kill | P1 | Group D |
+| **F-08** | A show that already started/ended can still be booked | P1 | **FIXED** |
+| **F-09** | `ttlSeconds` unvalidated — 1-year holds accepted, `"abc"` returns HTTP 500 | P1 | **FIXED** |
+| F-02 | Multi-row INSERT deadlocks under reversed seat order (11/25 trials) | P2 | **FIXED** |
+| **F-10** | Duplicate seat ids return `409 SEATS_UNAVAILABLE` (false reason) instead of `400` | P2 | **FIXED** |
+| **F-11** | FK deletion policy was accidental rather than decided | P3 | **DECIDED** |
+| F-05 | Late payment after reallocation: inventory safe, money recovered only via reconciliation | — | Pass w/ caveat |
+| F-06 | `uniq_active_seat_claim` survives `HELD → CONFIRMED` | — | **Refuted (claim holds)** |
+
+---
+
+## 2. Round 2 — fundamental business logic
+
+`node tests/audit/P2-fundamentals.mjs` — each test resets the world and takes fresh seats.
+
+| ID | Scenario | Result | Verdict |
+|---|---|---|---|
+| B-01 | Hold against a nonexistent show | 400 VALIDATION_ERROR | PASS |
+| B-03 | Seat belonging to a different show | 409 NO_ALLOCATION | PASS |
+| B-04 | One request mixing seats from two shows | 409 NO_ALLOCATION | PASS |
+| B-05 | Book a show that started 3 days ago | **201 — hold created** | **FAIL (F-08)** |
+| B-07 | Duplicate seat id `[X,X]` | 409 SEATS_UNAVAILABLE | **FAIL (F-10)** |
+| B-09 | `quantity:1` + 96 explicit seat ids | **201 — 96 seats held** | **FAIL (F-07)** |
+| B-10 | `ttlSeconds = 31536000` (1 year) | 201, expires 2027-12-24 | **FAIL (F-09)** |
+| B-11 | `ttlSeconds = "abc"` | **500 INTERNAL** | **FAIL (F-09)** |
+| B-12 | Mixed available + held seats | 409, zero partial claims | PASS |
+| B-13 | User B releases User A's hold | 404 HOLD_NOT_FOUND | PASS |
+| B-14 | User B pays for User A's hold | 404 HOLD_NOT_FOUND | PASS |
+| B-15 | Release an already-released hold | 204 then 409 | PASS |
+| B-16 | Pay for a released hold | 409 HOLD_NO_LONGER_VALID | PASS |
+| B-17 | Re-pay with a **different** idempotency key | 201 then 200; 1 booking, 1 charge | PASS |
+| B-18 | Release a confirmed booking | 409 HOLD_NO_LONGER_VALID | PASS |
+| B-19 | Client submits its own price fields | server charged its own price | PASS |
+| B-20 | Show price ×10 after hold, then pay | held 28320, booked 28320 | PASS — price frozen at hold |
+
+**Reading:** ownership, lifecycle, state-machine and pricing logic are sound. Every failure is
+at the **HTTP input boundary**, which is hand-rolled and incomplete. That is a single
+localised weakness, not a design problem.
+
+### F-07 — entire-auditorium hold (P1)
+`src/http/routes/holds.ts` computes `quantity: Number(body.quantity ?? explicitSeats?.length ?? 1)`.
+`HoldSeatsUseCase` validates `quantity` is 1–10, but `ExplicitSeatStrategy` ignores `quantity`
+and allocates **every id in `explicitSeats`**. Sending `{quantity: 1, seatIds: [...96 ids]}`
+passes validation and claims the hall.
+```
+requested 15 explicit seats with quantity=1 -> HTTP 201, held 15
+requested 96 explicit seats with quantity=1 -> HTTP 201, held 96
+```
+*Fix:* validate `explicitSeats.length` against the cap, not the client-supplied `quantity`.
+
+### F-08 — bookable after the show has ended (P1)
+`startsAt` is read only for display and the peak-surcharge rule. No code path compares it to
+now. *Fix:* reject holds where `starts_at <= now()` (plus a cutoff), enforced in SQL so a
+concurrent clock change cannot slip past a read-then-act gap.
+
+### F-09 — `ttlSeconds` unvalidated (P1)
+Negative → hold already expired. 1 year → seat locked until 2027. `"abc"` → `NaN` reaches
+`make_interval` → **HTTP 500**. *Fix:* integer bounds check, clamp to a server maximum.
+
+### F-10 — duplicate seat ids misreported (P2)
+`[X, X]` violates `seat_hold_items_pkey` and is surfaced as `SEATS_UNAVAILABLE`, telling the
+client someone else holds a seat that is free. *Fix:* de-duplicate and reject at the boundary;
+distinguish the PK violation from the unique-claim violation by `constraint` name.
+
+### F-11 — inconsistent FK cascade topology (P3)
+```
+bookings.hold_id         -> seat_holds   NO ACTION
+payment_attempts.hold_id -> seat_holds   CASCADE
+seat_hold_items.hold_id  -> seat_holds   CASCADE
+seat_holds.show_id       -> shows        CASCADE
+```
+Deleting a show cascades to `seat_holds` and then fails on `bookings`. Safe by accident,
+unintentional by design. *Decision needed:* bookings should probably be `RESTRICT` deliberately
+(you must not silently delete financial records), with the cascade chain documented.
+
+---
+
+## 3. Round 1 — adversarial scenarios
+
+### F-01 (P1) — payment failure wedges the reservation
+`npx tsx tests/audit/T1-double-charge.ts`
+```
+attempt 1 -> gateway charged ₹396.48, settle() failed
+   idempotency row: DELETED (abandon)
+attempt 2 (same key) -> HOLD_NO_LONGER_VALID  (hold is PAYMENT_PENDING, TX1 needs HELD)
+reconciliation -> refunded
+   bookings created: 0   NET PAID: ₹0.00
+```
+**Root cause.** Three interacting faults: (a) the catch only refunds when the attempt is
+`SUCCEEDED`, but the failure *was* `settle()`, so the attempt is still `INITIATED` and the
+compensation branch is skipped; (b) `abandon()` deletes the idempotency row, permitting a
+retry; (c) the retry's TX1 requires `status='HELD'` and the hold is `PAYMENT_PENDING`, so it
+can never succeed. The customer is charged, refunded 120 s later, and never gets the seat.
+
+The predicted **double charge did not occur** — but only because the state machine blocks
+re-entry before the gateway is reached. `providerRef` is still a fresh UUID per attempt
+(`PayAndConfirmUseCase.ts:63`), so the gateway has no stable key to dedupe on. The protection
+is accidental and disappears if `PAYMENT_PENDING → HELD` becomes reachable on a non-decline.
+
+### F-02 (P2) — single-statement INSERT does not eliminate deadlock
+`node tests/audit/T2-deadlock.mjs`. `unnest()` preserves caller array order.
+
+| Array order | ok | 40P01 deadlock | 55P03 lock timeout |
+|---|---|---|---|
+| Reversed `[A1,A2]` vs `[A2,A1]` | 25 | **11** | 14 |
+| Sorted | 25 | **0** | 25 |
+| 3-way cycle, unsorted | 25 | 1 | 49 |
+| 3-way cycle, sorted | 25 | **0** | 50 |
+
+The README claim *"no application-level lock ordering to get right"* is **false**. Single-statement
+insertion removes partial acquisition and cleanup; it does **not** remove the need for ordering.
+Sorting is necessary but must not be claimed to eliminate every deadlock in the system —
+`sweepExpired`, `dropClaims` and reconciliation take locks on other paths that were not analysed.
+
+### F-03 (P1) — unbounded database waiting
+```
+lock_timeout = 0   statement_timeout = 0   idle_in_transaction_session_timeout = 0
+```
+Observed during F-02: one `idle in transaction` session blocked another indefinitely.
+A single stalled client can hold a seat claim and exhaust the 20-connection pool.
+
+### F-04 (P1) — stranded idempotency records
+`node tests/audit/T3-T4-fixed.mjs`
+```
+retry 1 / 2 / 3 (after sweep + reconcile): HTTP 409 REQUEST_IN_FLIGHT
+idempotency row still: IN_PROGRESS
+```
+`IN_PROGRESS` is cleared only by `abandon()` inside a `catch` — **which does not run on SIGKILL**.
+No TTL, no sweeper coverage, no recovery path. A timeout alone would not be a safe fix: it does
+not prove the original operation stopped running.
+
+### F-05 — late payment after reallocation: PASS with caveat
+B keeps the seat, exactly one booking, no double booking. A's money is recovered only by
+reconciliation (≥120 s), not by the immediate catch — same root cause as F-01.
+
+### F-06 — confirmed-seat protection: REFUTED (the claim holds)
+Claim rows are retained through `HELD → CONFIRMED`; a direct SQL double-claim bypassing all
+application code is rejected (`23505 uniq_active_seat_claim`); neither sweeper nor reconciliation
+strips it.
+
+---
+
+## 4. Verified guarantees (do not regress these)
+
+- Database-enforced: one active claim per `(show_id, seat_id)`; one booking per hold.
+- Multi-seat holds are all-or-nothing, including the mixed available/held case (zero partial rows).
+- Ownership checks hold for release and pay across simulated identities.
+- Price is frozen at hold creation; a later show-price change does not alter the booking amount.
+- The client cannot influence price.
+- Correctness is identical with `SHEDDER=noop` (Redis entirely absent).
+- Terminal states are terminal: a confirmed booking cannot be released.
+
+---
+
+## 5. Audit-quality notes (the tests lied four times)
+
+Recorded because it is the most transferable lesson here.
+
+1. Deadlock harness rolled each transaction back as soon as its *own* insert settled → the two
+   sides rarely overlapped → read 1/30 instead of 11/25.
+2. Stranded-key test used a fabricated `request_hash` → hit the `HASH_MISMATCH` branch and
+   reported "recovered" when the real branch was never reached.
+3. Late-payment test ran with the shedder on → a stale shed key blocked user B → zero bookings,
+   which the script mislabelled as a double booking.
+4. Round 2 ran without per-test isolation → B-09's bulk grab starved eight later tests into
+   meaningless `400`s; and a leftover past-dated `Old Film` show sorted first in `listShows()`
+   (ordered by `starts_at`) so `shows[0]` silently became a 5-seat stub. A BIGINT compared as a
+   string also turned a passing price-freeze test into a false FAIL.
+
+Every one of these reported a confident wrong answer. **A test that does not reach the code it
+names is worse than no test.**
+
+---
+
+## 6. Proposed remediation order (not yet applied)
+
+**Group A — input boundary (F-07, F-08, F-09, F-10).** Small, independent, no concurrency
+interaction. Fix together, one regression test each.
+
+**Group B — bounded waiting (F-03).** Set `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout`; map `55P03`/`57014` to a distinct response, **not** 409.
+
+**Group C — deterministic ordering (F-02).** Sort seat ids before insert; audit lock order on
+`sweepExpired`, `dropClaims` and reconciliation before claiming anything broader.
+
+**Group D — payment lifecycle (F-01, F-04, F-05 together).** The largest piece and the only one
+needing design before code: durable payment identity, resumable operations, and distinguishing
+*definitely not charged* from *unknown*. Must not be patched piecemeal.
+
+Groups A–C are mechanical. Group D is a design decision and should be written down before
+implementation.
+
+
+---
+
+## 7. Remediation — Groups A, B, C (applied and verified)
+
+Verified 2026-12-24 against PostgreSQL 16 + Redis 7. Full suite run twice: with Redis
+and with `SHEDDER=noop`.
+
+### Group A — fundamental business correctness
+
+The central change is **where** the rules live. Every invariant moved into
+`src/domain/reservationPolicy.ts` and is enforced by the use case, not the route, so the
+Simulation Lab, a test or any future entry point gets the same rules. F-07 existed
+precisely because the route derived `quantity` from the client, the use case validated
+that derived number, and `ExplicitSeatStrategy` then ignored it.
+
+| Finding | Fix | Evidence |
+|---|---|---|
+| F-07 | Count is taken from `explicitSeats.length` when present, never the client's `quantity`; `assertAllocationWithinCap` re-checks the **actual allocation** after the strategy runs | 96-seat request → `400` |
+| F-08 | Cutoff policy with three rules: HOLD refused within 15 min of start; PAYMENT_START refused once started; **PAYMENT_COMPLETE always allowed** (the charge is in flight — refusing takes money and gives nothing). Enforced in SQL inside the hold transaction, so a clock crossing cannot slip between read and write | 6/6 boundary cases at −3 days, −1 min, +5, +14, +16, +1440 min |
+| F-09 | Customers never set hold duration; server default only. Override honoured solely where the lab surface is enabled, and clamped to 1–1800 s | 1-year → `400`, `"abc"` → `400` (was `500`) |
+| F-10 | Duplicates **rejected, not de-duplicated** — silently collapsing `[A1,A1]` would charge for one seat while the client believes it bought two. Backstop distinguishes `seat_hold_items_pkey` (caller error → 400) from `uniq_active_seat_claim` (real conflict → 409) | `[X,X]` → `400` |
+| F-11 | FK policy decided by what each record **is**: temporary/derived → CASCADE; historical/financial → RESTRICT. `payment_attempts` changed CASCADE → RESTRICT. Consequence is intended: a show with bookings or payments cannot be deleted without an explicit decision about the financial records | policy documented in `db/schema.sql` |
+
+**Result: 17/17 fundamentals pass** (was 11/17), plus 6/6 transactional cutoff cases.
+
+### Group B — bounded resource consumption
+
+Postgres defaults all three waits to 0, i.e. *forever*. One stalled transaction holding a
+seat claim could block every competing request, each pinning a pool connection.
+
+Timeouts are passed as **libpq startup options**, not issued as a `SET` from a pool
+`connect` handler. The handler version raced the pool's own first query on the same client
+and a connection could briefly serve traffic before its `SET` landed.
+
+```
+lock_timeout = 5000   statement_timeout = 15000   idle_in_transaction_session_timeout = 30000
+connectionTimeoutMillis = 5000   (bounded pool acquisition)
+```
+
+Infrastructure pressure is now `503 SERVICE_BUSY` + `Retry-After`, never `409`. Conflating
+them would tell a user a free seat was taken during a lock wait.
+
+```
+external transaction holds the seat lock, uncommitted
+  request terminated (did not hang)              5025ms
+  bounded by lock_timeout                        5025ms
+  reported as 503 SERVICE_BUSY, not 409          HTTP 503 pg=55P03
+  pool after:  size=1 idle=1 queued=0
+  seat bookable once the blocker releases        HTTP 201
+```
+**9/9 pass.** The scenario that hung indefinitely during the F-02 work now terminates in
+~5 s and the pool recovers with no leaked connections.
+
+### Group C — concurrency correctness
+
+`unnest()` preserves caller array order, so `[A1,A2]` against `[A2,A1]` took the
+unique-index locks in opposite orders. Seat ids are now **sorted before insert**.
+
+Three other paths took row locks and were audited:
+- **lazy expiry** in `createHold` — now locks `seat_holds` through an ordered
+  `SELECT … ORDER BY id FOR UPDATE` subquery
+- **sweeper** — now `FOR UPDATE SKIP LOCKED`; it is hygiene, so stepping over a row another
+  transaction owns is correct, and removes it from every lock cycle
+- **`dropClaims`** — scoped to a single `hold_id`; left as is, noted as unanalysed
+
+`withRetry` re-executes its callback, so an external effect inside it would be replayed and
+a deadlock would become a double charge. Audited: no `gateway.*` call appears inside any
+`withRetry`/`withTransaction` scope, and the rule is documented at the function.
+
+| Measurement | Before | After |
+|---|---|---|
+| Deadlocks, reversed 2-seat order (25 trials) | **11** | — |
+| 200 overlapping reversed-order API requests | — | **0 deadlocks, 0 5xx** |
+| `pg_stat_database.deadlocks` after the run | — | **0** |
+
+**Not claimed:** that sorting removes every possible deadlock. `dropClaims` and
+reconciliation were not exhaustively analysed.
+
+### Full regression after A + B + C
+
+| Suite | With Redis | No Redis |
+|---|---|---|
+| Unit (domain, databases stopped) | 7/7 | 7/7 |
+| Integration | 8/8 | 8/8 |
+| Fundamentals | 17/17 | 17/17 |
+| Transactional cutoff | 6/6 | — |
+| Bounded waiting | 9/9 | — |
+| Invariant harness | 300 runs, **0 violations**, p99 36.6 ms | 150 runs, **0 violations**, p99 36.8 ms |
+
+### Defect introduced and fixed during this work
+The first Group B implementation set timeouts from a `pool.on('connect')` handler, which
+raced the pool's own startup query (`client.query() when the client is already executing a
+query`) and left a window where a connection served traffic without timeouts. Replaced with
+libpq startup options. Recorded because it is exactly the class of bug this audit exists to
+catch — a fix that introduced its own race.
+
+
+---
+
+## 8. Post-acceptance checks on Groups A–C
+
+| # | Check | Result |
+|---|---|---|
+| 1 | PAYMENT_COMPLETE bypasses only the show-start cutoff | **PASS** — expired hold 409, other user 404, released hold 409; only the cutoff is bypassed |
+| 2 | Cutoff vs transaction timestamp | **PASS with caveat** — `NOW()` is frozen at transaction start (measured: 0 ms drift over 1201 ms). Slop bounded by `lock_timeout` (5 s). Immaterial against a 900 s HOLD margin; **F-13** for PAYMENT_START |
+| 3 | Pool exhaustion, 40 blocked vs pool of 20 | **PASS** — 39×409 + 1×503, max 5051 ms; 8 unrelated bookings all succeeded in ≤19 ms. No overall request deadline exists (bound = 5 s acquire + 5 s lock) |
+| 4 | Reversed-order deadlock, progress asserted | **PASS** — exactly one winner in **30/30** rounds, winner holds its seats, 0 5xx, `pg_stat_database.deadlocks = 0` |
+| 5 | FK RESTRICT vs expired-hold cleanup | **PASS** — sweeper expires the hold, releases claims, retains the payment record, seat reclaimable. (First run's 409 was a bounded shedder false-rejection, not an FK problem) |
+| 6 | Outdated claims corrected | **DONE** — README's false deadlock claim replaced with the measurement and the correction |
+
+### F-12 (P2, new) — a declined payment keeps the extended deadline
+Entering payment extends `expires_at` to +10 min. A decline returns the hold to `HELD`
+**without restoring the original deadline**.
+```
+hold TTL requested       : 20s
+expires_at after decline : +580s  (status HELD)
+```
+A user who triggers a decline converts a 20-second hold into a ten-minute one. Mild
+denial-of-inventory. Folded into Group D, where the deadline policy lives.
+
+### F-13 (P3, new) — cutoff evaluated against transaction start time
+`NOW()` is `transaction_timestamp()`, so a transaction that waits on a lock evaluates the
+booking cutoff against when it *began*. Bounded by `lock_timeout` (5 s). Irrelevant to the
+15-minute HOLD cutoff; means PAYMENT_START can be admitted up to ~5 s after a show begins.
+Fix if wanted: `clock_timestamp()` for cutoff comparisons only — expiry should keep `NOW()`,
+where a stable in-transaction clock is the safer choice.
+
+### Not fixed, recorded deliberately
+**No overall request deadline.** Individual SQL waits are bounded, but a single request can
+still accumulate ~5 s pool acquisition plus ~5 s lock wait. Unrelated traffic was shown not
+to starve under full pool pressure, so this is a latency bound rather than an availability
+risk.
