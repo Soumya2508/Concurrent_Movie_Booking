@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+frontend/dist/
+frontend/node_modules/
+
+# stray Redis dump if redis-server is run from this directory
+dump.rdb
+
+# interview prep — kept out of the public repo deliberately
+docs/INTERVIEW_REPORT.md

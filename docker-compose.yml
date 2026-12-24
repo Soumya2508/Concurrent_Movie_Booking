@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: movies
+      POSTGRES_PASSWORD: movies123
+      POSTGRES_DB: movie_booking
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U movies -d movie_booking"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    # No persistence on purpose: Redis holds NO authoritative state here, so there
+    # is nothing to lose. If losing a Redis restart mattered, the design would be wrong.
+    command: redis-server --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    ports: ["3000:3000"]
+    environment:
+      DB_HOST: postgres
+      REDIS_HOST: redis
+      SHEDDER: ${SHEDDER:-redis}
+      HOLD_TTL_SECONDS: 120
+      PAYMENT_WINDOW_SECONDS: 600
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis:    { condition: service_healthy }
+    # Migrate + seed on boot so `docker compose up` is genuinely one command.
+    command: >
+      sh -c "node_modules/.bin/tsx src/infra/migrate.ts &&
+             node_modules/.bin/tsx src/infra/seed.ts &&
+             node dist/http/server.js"
+
+volumes:
+  pgdata:
