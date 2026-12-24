@@ -4,6 +4,8 @@
  * These are NORMAL under load and the application MUST retry them. v1 had no retry
  * loop, so this class of error surfaced to users as a 500.
  */
+import { bump } from './metrics.js';
+
 const RETRYABLE = new Set(['40001', '40P01']);
 
 export const isRetryable = (err: unknown): boolean =>
@@ -15,9 +17,9 @@ export const isRetryable = (err: unknown): boolean =>
  * sending mail) would be replayed on every retry, and a deadlock would silently
  * become a double charge.
  *
- * The payment saga obeys this by construction: `gateway.charge()` is called between
- * TX1 and TX2a with no transaction open and no retry wrapper around it. Audited at
- * PayAndConfirmUseCase — TX1 and TX2a contain only SQL.
+ * The payment saga obeys this by construction: `gateway.charge()` runs between TX-B
+ * and TX-C with no transaction open and no retry wrapper around it. Audited at
+ * PaymentService — every withRetry block there contains only SQL.
  */
 export async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   let lastErr: unknown;
@@ -26,7 +28,15 @@ export async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (!isRetryable(err) || i === attempts - 1) throw err;
+      const code = String((err as { code?: string }).code);
+      if (code === '40P01') bump('deadlocks');
+      if (code === '40001') bump('serializationFailures');
+      if (!isRetryable(err) || i === attempts - 1) {
+        // Bounded, and the bound is visible: exhaustion is counted, not hidden.
+        if (isRetryable(err)) bump('retriesExhausted');
+        throw err;
+      }
+      bump('retries');
       const backoff = 2 ** i * 10 + Math.random() * 15; // jittered
       await new Promise((r) => setTimeout(r, backoff));
     }

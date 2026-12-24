@@ -3,7 +3,7 @@ import { withRetry } from '../infra/withRetry.js';
 import { PricingEngine } from '../domain/pricing/PricingEngine.js';
 import { BestAvailableContiguousStrategy } from '../domain/allocation/BestAvailableContiguousStrategy.js';
 import { ExplicitSeatStrategy } from '../domain/allocation/ExplicitSeatStrategy.js';
-import { NoAllocationError, SeatsUnavailableError, ValidationError } from '../domain/errors.js';
+import { NoAllocationError, SeatsUnavailableError, ShedRejectedError, ValidationError } from '../domain/errors.js';
 import {
   assertAllocationWithinCap, assertNoDuplicateSeats, assertRequestedSeatCount,
   assertShowBookable, BOOKING_CUTOFF_MINUTES,
@@ -82,7 +82,8 @@ export class HoldSeatsUseCase {
     if (cmd.explicitSeats?.length) {
       const admittedEarly = await this.shedder.tryClaim(
         cmd.showId, cmd.explicitSeats, cmd.userId, cmd.ttlSeconds * 1000);
-      if (!admittedEarly) throw new SeatsUnavailableError([...cmd.explicitSeats]);
+      // F-16: admission refusal, not a conflict. 503 + Retry-After, never 409.
+      if (!admittedEarly) throw new ShedRejectedError([...cmd.explicitSeats]);
     }
 
     // ---- choose seats (pure domain, outside the transaction) ----------------
@@ -117,7 +118,7 @@ export class HoldSeatsUseCase {
     if (!cmd.explicitSeats?.length) {
       const admitted = await this.shedder.tryClaim(
         cmd.showId, chosen, cmd.userId, cmd.ttlSeconds * 1000);
-      if (!admitted) throw new SeatsUnavailableError([...chosen]);
+      if (!admitted) throw new ShedRejectedError([...chosen]);
     }
 
     try {

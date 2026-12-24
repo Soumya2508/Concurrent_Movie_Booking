@@ -1,22 +1,25 @@
 -- ============================================================================
 --  Concurrent Movie Booking — v2 schema
 --  Correctness is enforced by CONSTRAINTS, not by application discipline.
+--
+--  THIS FILE IS NON-DESTRUCTIVE AND IDEMPOTENT.
+--  Applying it to a populated database preserves every booking, hold, payment
+--  attempt and ledger row. Applying it twice changes nothing the second time.
+--  It is safe to run on every boot, which is exactly what docker compose does.
+--
+--  To destroy data you must ask for it by name: `npm run db:reset`, which runs
+--  db/reset.sql. No ordinary start-up path can reach that file. See README
+--  "Data durability across restarts".
 -- ============================================================================
 
-DROP TABLE IF EXISTS payment_attempts    CASCADE;
-DROP TABLE IF EXISTS gateway_ledger      CASCADE;
-DROP TABLE IF EXISTS idempotency_keys    CASCADE;
-DROP TABLE IF EXISTS bookings            CASCADE;
-DROP TABLE IF EXISTS seat_hold_items     CASCADE;
-DROP TABLE IF EXISTS seat_holds          CASCADE;
-DROP TABLE IF EXISTS seats               CASCADE;
-DROP TABLE IF EXISTS shows               CASCADE;
-DROP TYPE  IF EXISTS hold_status         CASCADE;
+-- An enum has no CREATE TYPE IF NOT EXISTS, so guard it on the catalog.
+DO $$ BEGIN
+  CREATE TYPE hold_status AS ENUM
+    ('HELD','PAYMENT_PENDING','CONFIRMED','RELEASED','EXPIRED');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
-CREATE TYPE hold_status AS ENUM
-  ('HELD','PAYMENT_PENDING','CONFIRMED','RELEASED','EXPIRED');
-
-CREATE TABLE shows (
+CREATE TABLE IF NOT EXISTS shows (
   id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   movie_name       TEXT NOT NULL,
   theatre_name     TEXT NOT NULL,
@@ -28,7 +31,7 @@ CREATE TABLE shows (
 -- NOTE: seats has NO status column.
 -- Seat state is DERIVED from seat_hold_items. One source of truth means
 -- there is nothing that can drift. This is the central v1 fix.
-CREATE TABLE seats (
+CREATE TABLE IF NOT EXISTS seats (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   show_id     UUID NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
   row_label   TEXT NOT NULL,
@@ -36,9 +39,9 @@ CREATE TABLE seats (
   seat_class  TEXT NOT NULL CHECK (seat_class IN ('REGULAR','PREMIUM','RECLINER')),
   UNIQUE (show_id, row_label, seat_number)
 );
-CREATE INDEX idx_seats_show ON seats (show_id, row_label, seat_number);
+CREATE INDEX IF NOT EXISTS idx_seats_show ON seats (show_id, row_label, seat_number);
 
-CREATE TABLE seat_holds (
+CREATE TABLE IF NOT EXISTS seat_holds (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   show_id      UUID NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
   user_id      UUID NOT NULL,
@@ -54,11 +57,11 @@ CREATE TABLE seat_holds (
   reservation_expires_at TIMESTAMPTZ NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
-CREATE INDEX idx_holds_expiry ON seat_holds (expires_at)
+CREATE INDEX IF NOT EXISTS idx_holds_expiry ON seat_holds (expires_at)
   WHERE status IN ('HELD','PAYMENT_PENDING');
-CREATE INDEX idx_holds_user ON seat_holds (show_id, user_id, status);
+CREATE INDEX IF NOT EXISTS idx_holds_user ON seat_holds (show_id, user_id, status);
 
-CREATE TABLE seat_hold_items (
+CREATE TABLE IF NOT EXISTS seat_hold_items (
   hold_id UUID NOT NULL REFERENCES seat_holds(id) ON DELETE CASCADE,
   show_id UUID NOT NULL,
   seat_id UUID NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
@@ -73,10 +76,10 @@ CREATE TABLE seat_hold_items (
 --  Rows are removed when a hold ends negatively (released/expired); rows for a
 --  CONFIRMED hold are retained, which is what keeps a booked seat claimed.
 -- ============================================================================
-CREATE UNIQUE INDEX uniq_active_seat_claim ON seat_hold_items (show_id, seat_id);
-CREATE INDEX idx_hold_items_hold ON seat_hold_items (hold_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_active_seat_claim ON seat_hold_items (show_id, seat_id);
+CREATE INDEX IF NOT EXISTS idx_hold_items_hold ON seat_hold_items (hold_id);
 
-CREATE TABLE bookings (
+CREATE TABLE IF NOT EXISTS bookings (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   hold_id      UUID NOT NULL UNIQUE REFERENCES seat_holds(id),
   user_id      UUID NOT NULL,
@@ -84,7 +87,7 @@ CREATE TABLE bookings (
   confirmed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 -- UNIQUE(hold_id) => at most one booking per hold. Second guarantee.
-CREATE INDEX idx_bookings_user ON bookings (user_id);
+CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings (user_id);
 
 -- ============================================================================
 --  NO idempotency_keys TABLE.
@@ -99,7 +102,7 @@ CREATE INDEX idx_bookings_user ON bookings (user_id);
 --  See README "Payment API semantics" for what changed for clients.
 -- ============================================================================
 
-CREATE TABLE payment_attempts (
+CREATE TABLE IF NOT EXISTS payment_attempts (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   hold_id      UUID NOT NULL REFERENCES seat_holds(id) ON DELETE RESTRICT,
   -- Deterministic: pay_<holdId>_<attempt_no>. Derived from the HOLD, never from a
@@ -120,18 +123,18 @@ CREATE TABLE payment_attempts (
   refunded_at        TIMESTAMPTZ,
   CONSTRAINT refund_order CHECK (refunded_at IS NULL OR refund_required_at IS NOT NULL)
 );
-CREATE INDEX idx_payments_hold ON payment_attempts (hold_id);
+CREATE INDEX IF NOT EXISTS idx_payments_hold ON payment_attempts (hold_id);
 
 -- At most ONE unresolved attempt per hold. This is what makes "never issue an
 -- independent charge while the previous outcome is unresolved" a database guarantee,
 -- and it is also what makes two DIFFERENT idempotency keys on one hold safe.
-CREATE UNIQUE INDEX uniq_unresolved_attempt
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_unresolved_attempt
     ON payment_attempts (hold_id) WHERE status = 'INITIATED';
 
 -- Reconciler work queues.
-CREATE INDEX idx_attempts_unresolved ON payment_attempts (created_at)
+CREATE INDEX IF NOT EXISTS idx_attempts_unresolved ON payment_attempts (created_at)
     WHERE status = 'INITIATED';
-CREATE INDEX idx_attempts_unrefunded ON payment_attempts (refund_required_at)
+CREATE INDEX IF NOT EXISTS idx_attempts_unrefunded ON payment_attempts (refund_required_at)
     WHERE refund_required_at IS NOT NULL AND refunded_at IS NULL;
 
 -- ============================================================================
@@ -148,7 +151,7 @@ CREATE INDEX idx_attempts_unrefunded ON payment_attempts (refund_required_at)
 --         |                                                      |
 --         +---void CAS---> VOIDED (charge refused)            refund--> REFUNDED
 -- ============================================================================
-CREATE TABLE gateway_ledger (
+CREATE TABLE IF NOT EXISTS gateway_ledger (
   provider_ref    TEXT PRIMARY KEY,
   state           TEXT NOT NULL CHECK (state IN ('PROCESSING','CHARGED','DECLINED','VOIDED','REFUNDED')),
   amount_paise    BIGINT NOT NULL DEFAULT 0,
@@ -159,4 +162,50 @@ CREATE TABLE gateway_ledger (
   settled_at      TIMESTAMPTZ,
   refunded_at     TIMESTAMPTZ
 );
-CREATE INDEX idx_gw_due ON gateway_ledger (settle_at) WHERE state = 'PROCESSING';
+CREATE INDEX IF NOT EXISTS idx_gw_due ON gateway_ledger (settle_at) WHERE state = 'PROCESSING';
+
+
+-- ============================================================================
+--  FORWARD MIGRATION — pre-Group-D databases
+--  Additive and idempotent. These statements let a database created by the
+--  earlier schema move forward WITHOUT being dropped. On a fresh database the
+--  columns already exist and every statement here is a no-op.
+-- ============================================================================
+
+-- F-12: the immutable customer deadline. Added nullable, backfilled from the
+-- active deadline, then constrained — the only safe order on a populated table.
+ALTER TABLE seat_holds ADD COLUMN IF NOT EXISTS reservation_expires_at TIMESTAMPTZ;
+UPDATE seat_holds SET reservation_expires_at = expires_at
+  WHERE reservation_expires_at IS NULL;
+ALTER TABLE seat_holds ALTER COLUMN reservation_expires_at SET NOT NULL;
+
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS attempt_no         INT NOT NULL DEFAULT 1;
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS captured_paise     BIGINT;
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS refund_required_at TIMESTAMPTZ;
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS refund_reason      TEXT;
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS refunded_at        TIMESTAMPTZ;
+
+DO $$ BEGIN
+  ALTER TABLE payment_attempts
+    ADD CONSTRAINT refund_order CHECK (refunded_at IS NULL OR refund_required_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+-- payment_attempts.hold_id was CASCADE by accident (F-11). Financial history must
+-- not vanish with the hold that produced it.
+DO $$
+DECLARE con TEXT;
+BEGIN
+  SELECT conname INTO con FROM pg_constraint
+   WHERE conrelid = 'payment_attempts'::regclass AND contype = 'f' AND confdeltype = 'c';
+  IF con IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE payment_attempts DROP CONSTRAINT %I', con);
+    ALTER TABLE payment_attempts
+      ADD CONSTRAINT payment_attempts_hold_id_fkey
+      FOREIGN KEY (hold_id) REFERENCES seat_holds(id) ON DELETE RESTRICT;
+  END IF;
+END $$;
+
+-- The table whose removal eliminated F-04. Dropped here so an old database loses
+-- it too; nothing reads it any more.
+DROP TABLE IF EXISTS idempotency_keys CASCADE;

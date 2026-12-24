@@ -20,7 +20,8 @@ const check = (n: string, ok: boolean, d: string) => {
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-let showId: ReturnType<typeof asShowId> | null = null;
+// Non-null after setup; the finally block guards its own use.
+let showId!: ReturnType<typeof asShowId>;
 try {
 const show = await pool.query<{ id: string }>(
   `INSERT INTO shows (movie_name,theatre_name,starts_at,base_price_paise)

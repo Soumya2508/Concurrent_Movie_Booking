@@ -3,7 +3,9 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/http/server.ts",
@@ -13,7 +15,12 @@
     "test:unit": "node --test --import tsx tests/unit/*.test.ts",
     "test:integration": "node --test --import tsx --test-timeout=60000 tests/integration/*.test.ts",
     "test:invariants": "tsx tests/invariants/harness.ts",
-    "test:all": "npm run test:unit && npm run test:integration && npm run test:invariants"
+    "test:all": "npm run test:unit && npm run test:integration && npm run test:invariants",
+    "db:reset": "tsx src/infra/reset.ts",
+    "db:rebuild": "npm run db:reset -- --yes && npm run migrate && npm run seed",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "regression": "./scripts/regression.sh",
+    "test:ui": "python3 -I tests/ui/parity.py"
   },
   "dependencies": {
     "cors": "^2.8.5",

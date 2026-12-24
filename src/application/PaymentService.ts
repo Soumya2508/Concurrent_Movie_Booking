@@ -261,8 +261,24 @@ export class PaymentService {
       }
       return { kind: 'REFUND_PENDING', reason: attempt.refundReason ?? 'refund not yet confirmed' };
     } catch {
-      // Stays discoverable by the reconciler; refundedAt remains null.
-      return { kind: 'REFUND_PENDING', reason: 'gateway unreachable during refund' };
+      // F-15. A throw here does NOT mean the refund failed: the refund takes effect
+      // before the response is returned, so a lost response leaves the money already
+      // back with nothing recorded locally. Assuming failure left refunded_at null
+      // forever — P2 never drained and I8 eventually reported a permanent
+      // inconsistency over money that had in fact been returned.
+      //
+      // This is the same mistake as treating gateway NOT_FOUND as a definitive
+      // failure on the charge side: ASK the gateway, never infer from the exception.
+      try {
+        const actual = await this.gateway.status(attempt.providerRef);
+        if (actual.state === 'REFUNDED' || actual.state === 'VOIDED' || actual.state === 'DECLINED') {
+          await this.attempts.markRefunded(attempt.id);
+          return { kind: 'COMPENSATED', reason: attempt.refundReason ?? 'refunded' };
+        }
+      } catch {
+        // Gateway genuinely unreachable. Leave it pending for the reconciler.
+      }
+      return { kind: 'REFUND_PENDING', reason: 'refund outcome unknown; will re-check' };
     }
   }
 

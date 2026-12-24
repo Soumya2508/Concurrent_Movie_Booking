@@ -19,7 +19,21 @@ function classFor(row: string): SeatClass {
   return SeatClass.REGULAR;
 }
 
-await pool.query('TRUNCATE gateway_ledger, payment_attempts, bookings, seat_hold_items, seat_holds, seats, shows CASCADE');
+/**
+ * Idempotent and ADDITIVE. Seeding a database that already has a catalogue does
+ * nothing, so this is safe on every boot — it cannot wipe a demo mid-session.
+ * (It used to begin with a TRUNCATE, which is precisely what made `docker compose
+ * up` destroy the previous run's bookings.)
+ */
+const existing = Number(
+  (await pool.query<{ n: string }>('SELECT count(*)::text AS n FROM shows')).rows[0]!.n,
+);
+if (existing > 0) {
+  console.log(`✓ catalogue already present (${existing} shows) — nothing seeded`);
+  console.log('  to rebuild from scratch: npm run db:reset -- --yes && npm run migrate && npm run seed');
+  await pool.end();
+  process.exit(0);
+}
 
 const now = new Date();
 for (const [idx, m] of MOVIES.entries()) {

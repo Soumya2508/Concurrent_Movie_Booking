@@ -1,10 +1,18 @@
 import type { NextFunction, Request, Response } from 'express';
-import { DomainError, SeatsUnavailableError } from '../domain/errors.js';
+import { DomainError, SeatsUnavailableError, ShedRejectedError } from '../domain/errors.js';
 import { isInfrastructureTimeout } from '../infra/withRetry.js';
+import { bump } from '../infra/metrics.js';
 
 export function errorMapper(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
   if (err instanceof SeatsUnavailableError) {
+    bump('seatConflicts');
     res.status(409).json({ error: err.code, message: err.message, seatIds: err.seatIds });
+    return;
+  }
+  if (err instanceof ShedRejectedError) {
+    bump('shedRejections');
+    res.setHeader('Retry-After', '1');
+    res.status(503).json({ error: err.code, message: err.message, seatIds: err.seatIds, shed: true });
     return;
   }
   if (err instanceof DomainError) {
@@ -14,6 +22,7 @@ export function errorMapper(err: unknown, _req: Request, res: Response, _next: N
   // Infrastructure pressure is 503 + Retry-After, never 409. Conflating the two was
   // how v1 would have told a user a free seat was taken during a lock wait.
   if (isInfrastructureTimeout(err)) {
+    bump('infraTimeouts');
     res.setHeader('Retry-After', '1');
     res.status(503).json({
       error: 'SERVICE_BUSY',

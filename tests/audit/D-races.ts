@@ -30,7 +30,7 @@ const ledger = async () => {
 const clear = () => pool.query('TRUNCATE gateway_ledger');
 
 const gw = new PersistentGateway({
-  declineRate: 0, minLatencyMs: 10, maxLatencyMs: 20, lostResponseRate: 0, unavailable: false,
+  declineRate: 0, minLatencyMs: 10, maxLatencyMs: 20, lostResponseRate: 0, refundLostResponseRate: 0, unavailable: false,
 });
 const AMT = Money.fromPaise(50000);
 

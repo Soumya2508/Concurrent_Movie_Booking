@@ -17,15 +17,23 @@ test('500 concurrent users on ONE seat: exactly one winner', async () => {
 
   const winners = results.filter((r) => r.status === 201);
   const conflicts = results.filter((r) => r.status === 409);
-  const other = results.filter((r) => r.status !== 201 && r.status !== 409);
+  // F-16: with the load shedder enabled, a loser may be refused ADMISSION (503 +
+  // Retry-After) instead of being told the seat is taken (409). Both are clean
+  // rejections; what must never happen is a 500 or a second winner. These tests ran
+  // only against the default no-shedder configuration and encoded 409 as the ONLY
+  // acceptable rejection, so they broke the moment the shedder was switched on.
+  const shed = results.filter((r) => r.status === 503);
+  const other = results.filter((r) => ![201, 409, 503].includes(r.status));
   const times = results.map((r) => r.ms);
 
-  console.log(`\n  [1 seat x ${N}] winners=${winners.length} conflicts=${conflicts.length} other=${other.length}`);
+  console.log(`\n  [1 seat x ${N}] winners=${winners.length} conflicts=${conflicts.length} shed=${shed.length} other=${other.length}`);
   console.log(`  latency p50=${percentile(times, 0.5)}ms p95=${percentile(times, 0.95)}ms p99=${percentile(times, 0.99)}ms`);
   if (other.length) console.log('  unexpected:', other.slice(0, 3).map((o) => `${o.status} ${JSON.stringify(o.body)}`));
 
   assert.equal(winners.length, 1, 'exactly one hold must succeed');
-  assert.equal(other.length, 0, 'every loser must get a clean 409, never a 500');
+  assert.equal(other.length, 0, 'every loser must get a clean 409 or 503, never a 500');
+  assert.equal(winners.length + conflicts.length + shed.length, results.length,
+    'every request is accounted for as winner, conflict or shed');
 
   const inv = await invariants();
   assert.ok(inv.allOk, `invariants violated: ${JSON.stringify(inv.results.filter((r) => !r.ok))}`);
@@ -53,7 +61,7 @@ test('overlapping MULTI-seat holds are all-or-nothing (no partial claims)', asyn
 
   const claimed = new Set<string>();
   for (const r of results) {
-    assert.ok(r.status === 201 || r.status === 409, `expected 201/409, got ${r.status}`);
+    assert.ok([201, 409, 503].includes(r.status), `expected 201/409/503, got ${r.status}`);
     if (r.status === 201) {
       for (const s of r.body.seatIds!) {
         assert.ok(!claimed.has(s), 'a seat was claimed by two holds');

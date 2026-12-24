@@ -62,25 +62,47 @@ export interface BookingRepository {
   listForUser(userId: UserId): Promise<readonly Booking[]>;
 }
 
+/**
+ * Payment attempts. Every mutation returns a boolean taken from rowCount, so a caller
+ * that LOST a race (zero rows matched its guard) can abort instead of carrying on
+ * against state someone else already changed. That is what makes the transactional
+ * guards in PaymentService checkable rather than hopeful.
+ *
+ * There is no IdempotencyStore port any more. The table it fronted was removed in
+ * Group D — it duplicated an answer the hold already gives, and that duplication WAS
+ * F-04. See db/schema.sql for the rationale.
+ */
 export interface PaymentRepository {
-  recordAttempt(holdId: HoldId, providerRef: string, amount: Money, tx: Tx): Promise<void>;
-  settle(providerRef: string, status: 'SUCCEEDED' | 'FAILED', tx?: Tx): Promise<void>;
-  findByRef(providerRef: string): Promise<{ holdId: HoldId; status: string } | null>;
+  findById(id: string, tx?: Tx): Promise<PaymentAttempt | null>;
+  /** The at-most-one INITIATED attempt for this hold (uniq_unresolved_attempt). */
+  findUnresolved(holdId: HoldId, tx?: Tx): Promise<PaymentAttempt | null>;
+  listForHold(holdId: HoldId): Promise<readonly PaymentAttempt[]>;
+  /** SELECT ... FOR UPDATE on one attempt. First lock in the payment ordering. */
+  lock(id: string, tx: Tx): Promise<PaymentAttempt | null>;
+  nextAttemptNo(holdId: HoldId, tx: Tx): Promise<number>;
+  create(holdId: HoldId, providerRef: string, attemptNo: number, amountPaise: number, tx: Tx): Promise<PaymentAttempt>;
+  markSucceeded(id: string, capturedPaise: number, tx: Tx): Promise<boolean>;
+  markFailed(id: string, tx: Tx): Promise<boolean>;
+  /** The durable compensation DECISION. Commits before any external refund call. */
+  markRefundRequired(id: string, capturedPaise: number | null, reason: string, tx: Tx): Promise<boolean>;
+  /** Written only after the gateway verifiably reports REFUNDED. */
+  markRefunded(id: string): Promise<boolean>;
+  /** Reconciler queue: unresolved charges AND outstanding refunds. */
+  findWork(staleAfterSeconds: number): Promise<readonly PaymentAttempt[]>;
 }
 
-export interface IdempotencyStore {
-  /**
-   * @returns {replay: response} when this key already COMPLETED,
-   *          {inFlight: true} when another request owns it right now,
-   *          {acquired: true} when the caller may proceed.
-   */
-  begin(key: string, requestHash: string): Promise<
-    | { readonly kind: 'ACQUIRED' }
-    | { readonly kind: 'REPLAY'; readonly response: unknown }
-    | { readonly kind: 'IN_FLIGHT' }
-    | { readonly kind: 'HASH_MISMATCH' }
-  >;
-  complete(key: string, response: unknown, tx: Tx): Promise<void>;
-  /** Transient failure: leave NO trace, so a retry re-executes. This is the v1 fix. */
-  abandon(key: string): Promise<void>;
+export type AttemptStatus = 'INITIATED' | 'SUCCEEDED' | 'FAILED';
+
+export interface PaymentAttempt {
+  readonly id: string;
+  readonly holdId: HoldId;
+  readonly providerRef: string;
+  readonly attemptNo: number;
+  readonly status: AttemptStatus;
+  readonly amountPaise: number;
+  readonly capturedPaise: number | null;
+  readonly refundRequiredAt: Date | null;
+  readonly refundReason: string | null;
+  readonly refundedAt: Date | null;
+  readonly createdAt: Date;
 }

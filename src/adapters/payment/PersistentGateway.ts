@@ -9,6 +9,9 @@ export interface GatewayFaults {
   maxLatencyMs: number;
   /** Probability the call throws AFTER the charge was durably accepted (lost response). */
   lostResponseRate: number;
+  /** Probability a REFUND takes effect and then throws (D-10). The money is back but
+   *  the caller never learns it, so recovery must re-check the gateway, not re-refund. */
+  refundLostResponseRate: number;
   /** When true every call reports UNAVAILABLE without touching the ledger. */
   unavailable: boolean;
 }
@@ -44,7 +47,8 @@ export class PersistentGateway implements PaymentGateway {
   readonly name = 'persistent-simulated';
 
   constructor(public faults: GatewayFaults = {
-    declineRate: 0, minLatencyMs: 20, maxLatencyMs: 80, lostResponseRate: 0, unavailable: false,
+    declineRate: 0, minLatencyMs: 20, maxLatencyMs: 80, lostResponseRate: 0,
+    refundLostResponseRate: 0, unavailable: false,
   }) {}
 
   static refFor(holdId: string, attemptNo: number): string {
@@ -135,6 +139,10 @@ export class PersistentGateway implements PaymentGateway {
     await pool.query(
       `UPDATE gateway_ledger SET state='REFUNDED', refunded_at = clock_timestamp()
         WHERE provider_ref = $1 AND state = 'CHARGED'`, [providerRef]);
+    // The refund is durable BEFORE this point, so a lost response here leaves the money
+    // already returned. A caller that treats the throw as "refund failed" and retries
+    // must not refund twice — the UPDATE's `state='CHARGED'` guard is what prevents it.
+    if (Math.random() < this.faults.refundLostResponseRate) throw new LostResponseError();
     return this.status(providerRef);
   }
 

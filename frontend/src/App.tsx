@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { req, rupees, uuid } from './api.ts';
 import type {
-  Booking, Hold, InvariantResult, LabConfig, SeatView, Show, Stats,
+  Booking, Hold, Invariants, LabConfig, SeatView, Show, Stats,
 } from './types.ts';
 import { SeatMap } from './components/SeatMap.tsx';
 import { InvariantPanel, StatsPanel } from './components/InvariantPanel.tsx';
+import { ScenarioRunner } from './components/ScenarioRunner.tsx';
 import { ConcurrencyLab } from './components/ConcurrencyLab.tsx';
 import { VirtualUsers } from './components/VirtualUsers.tsx';
 import { ChaosPanel } from './components/ChaosPanel.tsx';
@@ -25,8 +26,8 @@ export function App() {
   const [err, setErr] = useState('');
   const [remaining, setRemaining] = useState(0);
 
-  const [invariants, setInvariants] = useState<{ allOk: boolean; results: InvariantResult[] }>(
-    { allOk: true, results: [] });
+  const [invariants, setInvariants] = useState<Invariants>(
+    { allOk: true, results: [], pending: [], pendingTotal: 0, recoverySlaSeconds: 120 });
   const [checkedAt, setCheckedAt] = useState('—');
   const [stats, setStats] = useState<Stats | null>(null);
   const [cfg, setCfg] = useState<LabConfig | null>(null);
@@ -54,7 +55,7 @@ export function App() {
   }, [showId, userId]);
 
   const loadInvariants = useCallback(async () => {
-    const r = await req<{ allOk: boolean; results: InvariantResult[] }>('GET', '/api/lab/invariants');
+    const r = await req<Invariants>('GET', '/api/lab/invariants');
     if (r.body?.results) {
       setInvariants(r.body);
       setCheckedAt(new Date().toLocaleTimeString('en-GB', { hour12: false }));
@@ -62,9 +63,10 @@ export function App() {
   }, []);
 
   const loadStats = useCallback(async () => {
-    const r = await req<Stats>('GET', '/api/lab/stats');
+    // Scoped to the selected show; process counters still arrive under `global`.
+    const r = await req<Stats>('GET', `/api/lab/stats${showId ? `?showId=${showId}` : ''}`);
     if (r.status === 200) setStats(r.body);
-  }, []);
+  }, [showId]);   // the query is scoped, so the callback must follow the selection
 
   const loadCfg = useCallback(async () => {
     setCfg((await req<LabConfig>('GET', '/api/lab/config')).body);
@@ -116,6 +118,11 @@ export function App() {
   }, [hold]);
 
   // ---- actions ------------------------------------------------------------
+  /** One place to re-read the world after a scenario changes it. */
+  const refreshAll = useCallback(() => {
+    void loadSeats(); void loadInvariants(); void loadStats(); void loadCfg();
+  }, [loadSeats, loadInvariants, loadStats, loadCfg]);
+
   function toggleSeat(seat: SeatView) {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -186,8 +193,8 @@ export function App() {
       <header className="top">
         <h1>Concurrent Movie Booking</h1>
         <span className="sub">
-          Postgres-authoritative seat reservation · Redis as load shedder ·
-          live invariants
+          PostgreSQL is the sole authority · Redis is an optional load shedder, off by
+          default · invariants checked live
         </span>
         <div className="tabs">
           <button className={`tab ${tab === 'book' ? 'on' : ''}`} onClick={() => setTab('book')}>
@@ -231,7 +238,7 @@ export function App() {
             <SeatMap seats={seats} selected={selected} flashing={flashing} onToggle={toggleSeat} />
           </div>
 
-          <div className="grid" style={{ gridTemplateColumns: '1fr', alignContent: 'start' }}>
+          <div className="stack">
             <div className="panel">
               <h3>Your booking</h3>
               {err && <div className="badge bad" style={{ marginBottom: 10 }}>{err}</div>}
@@ -315,34 +322,32 @@ export function App() {
           </div>
         </div>
       ) : (
-        <div className="grid" style={{ gap: 16 }}>
-          <div className="grid cols-2">
-            <ConcurrencyLab
-              showId={showId}
-              seats={seats}
-              log={log}
-              onDone={() => { void loadSeats(); void loadInvariants(); void loadStats(); }}
-            />
-            <div className="grid" style={{ gridTemplateColumns: '1fr', alignContent: 'start' }}>
-              <InvariantPanel results={invariants.results} allOk={invariants.allOk} checkedAt={checkedAt} />
-              <ChaosPanel log={log} onChange={() => { void loadCfg(); void loadInvariants(); }} />
-            </div>
-          </div>
-
-          <div className="grid cols-2">
+        /* Two independently packed columns. A row-based grid stretched every row to
+           its tallest panel, which left a large empty area under every short one. */
+        <div className="lab-columns">
+          <div className="stack">
+            <ScenarioRunner showId={showId} seats={seats} log={log} onDone={refreshAll} />
+            <ConcurrencyLab showId={showId} seats={seats} log={log} onDone={refreshAll} />
             <div className="panel">
-              <h3>Seat map — live</h3>
+              <div className="panel-head"><h3>Seat map — live</h3>
+                <span className="hint">same endpoint the Booking tab reads</span></div>
               <SeatMap seats={seats} selected={new Set()} flashing={flashing} onToggle={() => {}} />
             </div>
-            <div className="grid" style={{ gridTemplateColumns: '1fr', alignContent: 'start' }}>
-              <VirtualUsers showId={showId} seatsRef={seatsRef} log={log} />
-              <StatsPanel stats={stats} />
-            </div>
+            <ActivityLog lines={lines} />
           </div>
 
-          <div className="grid cols-2">
+          <div className="stack">
+            <InvariantPanel
+              results={invariants.results}
+              pending={invariants.pending}
+              allOk={invariants.allOk}
+              recoverySlaSeconds={invariants.recoverySlaSeconds}
+              checkedAt={checkedAt}
+            />
+            <StatsPanel stats={stats} />
+            <ChaosPanel log={log} onChange={() => { void loadCfg(); void loadInvariants(); }} />
+            <VirtualUsers showId={showId} seatsRef={seatsRef} log={log} />
             <StateMachineView />
-            <ActivityLog lines={lines} />
           </div>
         </div>
       )}

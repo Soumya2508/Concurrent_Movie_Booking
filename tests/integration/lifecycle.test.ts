@@ -19,7 +19,11 @@ test('expired hold frees its seat with NO sweeper run (lazy expiry)', async () =
   const blocked = await call('POST', '/api/holds', {
     showId, userId: uuid(), seatIds: [target.id],
   });
-  assert.equal(blocked.status, 409, 'a live hold must block');
+  // 409 "that seat is taken" without the shedder; 503 "retry shortly" with it, because
+  // the shedder refuses admission and cannot know whether the seat is really held
+  // (F-16). Either way the competitor is rejected and no second claim is created.
+  assert.ok([409, 503].includes(blocked.status),
+    `a live hold must block the competitor, got ${blocked.status}`);
 
   await sleep(1400);
 

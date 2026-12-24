@@ -28,12 +28,41 @@ export interface InvariantResult {
   id: string; title: string; violations: number; ok: boolean; sample: unknown[];
 }
 
+/** Transient, bounded, in-flight work. NOT a violation — see I8/I9 for the escalation. */
+export interface PendingState {
+  id: string; title: string; count: number; oldestSeconds: number;
+}
+
+export interface Invariants {
+  allOk: boolean;
+  results: InvariantResult[];
+  pending: PendingState[];
+  pendingTotal: number;
+  recoverySlaSeconds: number;
+}
+
+export interface Counters {
+  seatConflicts: number; deadlocks: number; serializationFailures: number;
+  retries: number; retriesExhausted: number; shedRejections: number;
+  infraTimeouts: number; recoveredPayments: number; refundsExecuted: number;
+}
+
 export interface Stats {
+  /** Whether the inventory/payment figures below cover one show or every show. */
+  scope: { kind: 'global' } | { kind: 'show'; showId: string };
   seats: number; held: number; booked: number; available: number;
   activeHolds: number; bookings: number;
-  paymentsSucceeded: number; paymentsFailed: number;
-  pool: { waits: number; avgWaitMs: number; maxWaitMs: number;
-          size: number; idle: number; queued: number };
+  payments: {
+    succeeded: number; failed: number;
+    /** In flight. Never rendered as a failure. */
+    unresolved: number; refundPending: number; refunded: number; netPaise: number;
+  };
+  /** Process-wide. Never scoped to a show, so never mistaken for one. */
+  global: Counters & {
+    shedder: string; redisDown: boolean;
+    pool: { waits: number; avgWaitMs: number; maxWaitMs: number;
+            size: number; idle: number; queued: number };
+  };
 }
 
 export interface LabConfig {
@@ -52,5 +81,5 @@ export interface Ledger { charges: number; refunds: number; voided: number; netP
 /** One request in a burst, for the waterfall. */
 export interface BurstRow {
   i: number; startMs: number; durationMs: number;
-  status: number; outcome: 'WON' | 'CONFLICT' | 'ERROR'; detail: string;
+  status: number; outcome: 'WON' | 'CONFLICT' | 'SHED' | 'ERROR'; detail: string;
 }

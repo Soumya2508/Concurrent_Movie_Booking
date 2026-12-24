@@ -3,7 +3,6 @@ import { Router } from 'express';
 import { container } from '../container.js';
 import { asyncRoute } from '../errorMapper.js';
 import { config } from '../../infra/config.js';
-import { hashRequest } from '../../application/hashRequest.js';
 import { ValidationError } from '../../domain/errors.js';
 import { resolveHoldTtlSeconds } from '../../domain/reservationPolicy.js';
 import { asHoldId, asSeatId, asShowId, asUserId } from '../../domain/ids.js';
@@ -15,6 +14,47 @@ const requireUuid = (v: unknown, field: string): string => {
   if (typeof v !== 'string' || !UUID_RE.test(v)) throw new ValidationError(`${field} must be a UUID`);
   return v;
 };
+
+/**
+ * GET /holds/:holdId — read a reservation and its outcome.
+ *
+ * The client keeps the holdId, so this is how it learns what happened when the
+ * answer to its own POST /pay was lost. `recovery` is the honest word for the state
+ * between "charged" and "resolved": not failed, not confirmed, being worked out.
+ */
+holdsRouter.get('/:holdId', asyncRoute(async (req, res) => {
+  const holdId = asHoldId(requireUuid(req.params.holdId, 'holdId'));
+  const hold = await container.holds.findHold(holdId);
+  if (!hold) { res.status(404).json({ error: 'HOLD_NOT_FOUND' }); return; }
+
+  const booking = await container.bookings.findByHold(holdId);
+  const attempts = await container.payments.listForHold(holdId);
+  const unresolved = attempts.find((a) => a.status === 'INITIATED');
+  const refundPending = attempts.find((a) => a.refundRequiredAt && !a.refundedAt);
+
+  res.json({
+    holdId,
+    showId: hold.showId,
+    userId: hold.userId,
+    status: hold.status,
+    amountPaise: hold.amount.paise,
+    seatIds: hold.seatIds,
+    expiresAt: hold.expiresAt.toISOString(),
+    booking: booking ? { bookingId: booking.id, confirmedAt: booking.confirmedAt.toISOString() } : null,
+    // A reservation in recovery is NOT a failure and NOT an invariant violation.
+    // The lab and the UI both key off this rather than guessing from status alone.
+    recovery: unresolved
+      ? { state: 'PAYMENT_UNRESOLVED', since: unresolved.createdAt.toISOString() }
+      : refundPending
+        ? { state: 'REFUND_PENDING', since: refundPending.refundRequiredAt!.toISOString() }
+        : null,
+    attempts: attempts.map((a) => ({
+      attemptNo: a.attemptNo, status: a.status,
+      capturedPaise: a.capturedPaise, refunded: !!a.refundedAt,
+      refundReason: a.refundReason,
+    })),
+  });
+}));
 
 /** POST /holds — claim seats. Explicit seats, or auto-allocate N together. */
 holdsRouter.post('/', asyncRoute(async (req, res) => {

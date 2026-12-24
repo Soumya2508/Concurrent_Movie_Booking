@@ -48,7 +48,10 @@ console.log('\n3. Service still healthy afterwards (no leaked connections)');
 const health=await j('GET','/health');
 const stats=(await j('GET','/api/lab/stats')).b;
 check('health ok', health.s===200, `HTTP ${health.s}`);
-check('pool not saturated', stats.pool.queued===0, `size=${stats.pool.size} idle=${stats.pool.idle} queued=${stats.pool.queued}`);
+// Pool figures are process-wide, so they live under `global`, not beside the
+// show-scoped inventory counts.
+const pool=stats.global.pool;
+check('pool not saturated', pool.queued===0, `size=${pool.size} idle=${pool.idle} queued=${pool.queued}`);
 const after=await j('POST','/api/holds',{showId,userId:U(),seatIds:[seat]});
 check('the seat is bookable once the blocker releases', after.s===201, `HTTP ${after.s}`);
 

@@ -31,13 +31,17 @@ services:
     environment:
       DB_HOST: postgres
       REDIS_HOST: redis
-      SHEDDER: ${SHEDDER:-redis}
+      # PostgreSQL-only by default; set SHEDDER=redis to enable the optional load shedder.
+      SHEDDER: ${SHEDDER:-noop}
       HOLD_TTL_SECONDS: 120
       PAYMENT_WINDOW_SECONDS: 600
     depends_on:
       postgres: { condition: service_healthy }
       redis:    { condition: service_healthy }
-    # Migrate + seed on boot so `docker compose up` is genuinely one command.
+    # Both steps are non-destructive: the schema is idempotent and the seed is
+    # skipped when a catalogue already exists. Restarting the stack therefore keeps
+    # every booking, reservation, payment attempt and ledger row from the last run.
+    # Destroying data requires `npm run db:reset -- --yes`, which no boot path runs.
     command: >
       sh -c "node_modules/.bin/tsx src/infra/migrate.ts &&
              node_modules/.bin/tsx src/infra/seed.ts &&

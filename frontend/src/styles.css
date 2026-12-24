@@ -150,3 +150,108 @@ table.sm td { padding: 5px 7px; border-bottom: 1px solid #1b2232; font-family: v
 .sm-state .n { font: 600 11px var(--mono); }
 .sm-state .arrows { color: var(--dim); font-size: 10.5px; margin-top: 3px; }
 .terminal { color: var(--dim); }
+
+/* ── Layout density ─────────────────────────────────────────────────────────
+   Panels used to be stretched by the grid to the height of their tallest
+   neighbour, which left large empty areas under the short ones. `.stack` packs
+   a column to content height instead, and `align-items: start` stops rows from
+   equalising. */
+.grid.cols-2 { align-items: start; }
+.stack { display: flex; flex-direction: column; gap: 14px; align-self: start; }
+.panel { padding: 14px 16px; }
+.panel h3 { margin: 0 0 8px; }
+.panel > p.hint:first-of-type { margin-top: 0; }
+.panel-head {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.panel-head h3 { margin: 0; }
+.panel-head .hint { margin: 0; }
+.hint.tiny { font-size: 11px; line-height: 1.45; margin: 10px 0 0; opacity: .72; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+/* ── Scenario grid ──────────────────────────────────────────────────────── */
+.scenario-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.scenario {
+  display: flex; flex-direction: column; gap: 3px; text-align: left;
+  padding: 9px 11px; border-radius: 8px; cursor: pointer;
+  background: var(--panel-2, #171a21); border: 1px solid var(--line, #262b36);
+  color: inherit; font: inherit; transition: border-color .15s, background .15s;
+}
+.scenario:hover:not(:disabled) { border-color: var(--accent, #4f8cff); background: #1b1f28; }
+.scenario:disabled { opacity: .5; cursor: default; }
+.scenario.busy { border-color: var(--warn, #d9a441); }
+.scenario.done { border-color: var(--ok, #35c08a); }
+.scenario.failed { border-color: var(--bad, #e2544c); }
+.scenario-id { font-size: 10px; letter-spacing: .09em; opacity: .55; font-weight: 700; }
+.scenario-label { font-size: 13px; font-weight: 600; }
+.scenario-note { font-size: 11px; opacity: .72; line-height: 1.35; }
+
+.scenario-results { display: flex; flex-direction: column; gap: 6px; }
+.scenario-results details {
+  border: 1px solid var(--line, #262b36); border-radius: 8px; padding: 8px 11px;
+  background: var(--panel-2, #171a21);
+}
+.scenario-results summary {
+  cursor: pointer; font-size: 12.5px; display: flex; align-items: center;
+  gap: 8px; flex-wrap: wrap;
+}
+.scenario-results summary strong { font-weight: 600; }
+.scenario-results ul { margin: 8px 0 2px; padding-left: 18px; }
+.scenario-results li { font-size: 11.5px; line-height: 1.6; opacity: .85; }
+
+/* ── Invariants: violations vs in-flight ────────────────────────────────── */
+ul.inv { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+ul.inv li {
+  display: grid; grid-template-columns: 26px 1fr auto; gap: 8px; align-items: baseline;
+  padding: 4px 7px; border-radius: 6px; font-size: 11.5px; line-height: 1.4;
+  border-left: 2px solid transparent;
+}
+ul.inv li.ok   { border-left-color: var(--ok, #35c08a); }
+ul.inv li.bad  { border-left-color: var(--bad, #e2544c); background: #2a1715; }
+ul.inv li.idle { border-left-color: #39404e; opacity: .6; }
+ul.inv li.busy { border-left-color: var(--warn, #d9a441); background: #241f14; }
+.inv-id { font-weight: 700; font-size: 10px; opacity: .6; letter-spacing: .05em; }
+.inv-count { font-variant-numeric: tabular-nums; font-size: 11px; opacity: .8; }
+.pending-block { margin-top: 10px; border-top: 1px dashed var(--line, #262b36); padding-top: 8px; }
+.pending-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .07em;
+  opacity: .66; margin-bottom: 5px;
+}
+.pending-head .hint { margin: 0; font-size: 10.5px; text-transform: none; letter-spacing: 0; }
+
+/* ── Metrics ────────────────────────────────────────────────────────────── */
+.metric-rows { display: flex; flex-direction: column; gap: 6px; }
+.metric-rows.global {
+  margin-top: 9px; border-top: 1px dashed var(--line, #262b36); padding-top: 9px;
+}
+.metric-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: stretch; }
+.metric-label {
+  flex: 0 0 100%; font-size: 10px; text-transform: uppercase; letter-spacing: .08em;
+  opacity: .55; margin-bottom: 1px;
+}
+.metric-label i { font-style: normal; text-transform: none; letter-spacing: 0; opacity: .8; }
+.metric-row .stat {
+  display: flex; flex-direction: column; gap: 1px; min-width: 62px;
+  padding: 5px 8px; border-radius: 6px; background: var(--panel-2, #171a21);
+  border: 1px solid var(--line, #262b36);
+}
+.metric-row .stat.wide { min-width: 96px; }
+.metric-row .stat b { font-size: 14px; font-variant-numeric: tabular-nums; font-weight: 650; }
+.metric-row .stat i { font-style: normal; font-size: 10px; opacity: .62; }
+.metric-row .stat.pend { border-color: var(--warn, #d9a441); }
+.metric-row .stat.pend b { color: var(--warn, #d9a441); }
+.metric-row .stat.good b { color: var(--ok, #35c08a); }
+.warn-text { color: var(--warn, #d9a441); }
+
+.wf-bar.SHED, .st.SHED { background: var(--warn, #d9a441); }
+.st.SHED { background: transparent; color: var(--warn, #d9a441); }
+
+/* Two columns that each pack to their own content, so a short panel never leaves a
+   hole the height of the tallest panel beside it. */
+.lab-columns { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .lab-columns { grid-template-columns: 1fr; } }
+.lab-columns .log { min-height: 150px; max-height: 240px; }

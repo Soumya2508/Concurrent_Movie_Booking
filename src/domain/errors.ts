@@ -37,6 +37,23 @@ export class NoAllocationError extends DomainError {
 export class PaymentFailedError extends DomainError {
   constructor(reason: string) { super('PAYMENT_FAILED', reason, 402); }
 }
+/**
+ * F-16. The load shedder refused ADMISSION. This is not a seat conflict.
+ *
+ * The shedder is advisory and can reject a seat Postgres considers free — a stale key
+ * from an abandoned request does exactly that. Reporting 409 SEATS_UNAVAILABLE there
+ * tells the user "someone else has that seat" when nobody does, which is the same lie
+ * this project refuses to tell during a lock wait (see errorMapper). The honest answer
+ * is "retry shortly"; Postgres, the authority, answers on the retry.
+ */
+export class ShedRejectedError extends DomainError {
+  constructor(seatIds: readonly string[] = []) {
+    super('SERVICE_BUSY', 'Too many requests are competing for these seats. Retry shortly.', 503);
+    this.seatIds = seatIds;
+  }
+  readonly seatIds: readonly string[];
+}
+
 export class ValidationError extends DomainError {
   constructor(message: string) { super('VALIDATION_ERROR', message, 400); }
 }

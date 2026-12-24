@@ -1,23 +1,10 @@
 import type { PoolClient } from 'pg';
+import type { AttemptStatus, PaymentAttempt, PaymentRepository } from '../../ports/repositories.js';
+export type { PaymentAttempt, AttemptStatus } from '../../ports/repositories.js';
 import { pool } from '../../infra/pool.js';
 import { asHoldId } from '../../domain/ids.js';
 import type { HoldId } from '../../domain/ids.js';
 
-export type AttemptStatus = 'INITIATED' | 'SUCCEEDED' | 'FAILED';
-
-export interface PaymentAttempt {
-  id: string;
-  holdId: HoldId;
-  providerRef: string;
-  attemptNo: number;
-  status: AttemptStatus;
-  amountPaise: number;
-  capturedPaise: number | null;
-  refundRequiredAt: Date | null;
-  refundReason: string | null;
-  refundedAt: Date | null;
-  createdAt: Date;
-}
 
 interface Row {
   id: string; hold_id: string; provider_ref: string; attempt_no: number;
@@ -33,7 +20,7 @@ const map = (r: Row): PaymentAttempt => ({
   refundReason: r.refund_reason, refundedAt: r.refunded_at, createdAt: r.created_at,
 });
 
-export class PgPaymentRepository {
+export class PgPaymentRepository implements PaymentRepository {
   async findById(id: string, tx?: PoolClient): Promise<PaymentAttempt | null> {
     const q = tx ?? pool;
     const r = await q.query<Row>(`SELECT * FROM payment_attempts WHERE id = $1`, [id]);

@@ -1,14 +1,16 @@
 # Concurrent Movie Booking — v2
 
-A seat-reservation backend where **Postgres is the sole authority for correctness** and
-**Redis is a load shedder that can be switched off mid-demo without changing a single
-outcome**.
+A seat-reservation backend where **PostgreSQL is the sole authority for correctness**
+and **Redis is an optional load shedder — off by default — that can be killed outright
+without changing a single outcome**.
 
 ```bash
 docker compose up --build        # → http://localhost:3000
 ```
 
-That is the whole setup. Migration and seeding run on boot.
+That is the whole setup. Migration and seeding run on boot, and **both are
+non-destructive**: restarting the stack keeps every booking, reservation, payment
+attempt and ledger row from the previous run.
 
 ---
 
@@ -17,10 +19,14 @@ That is the whole setup. Migration and seeding run on boot.
 1. Open <http://localhost:3000> in **two** browser windows. Hold a seat in one — it greys
    out in the other instantly (Server-Sent Events).
 2. Switch to **Simulation Lab** → *Fire 200 concurrent requests*. One green bar, 199 grey
-   409s, zero red. All four invariants stay green.
-3. Hit **Kill Redis shedder**, fire again. Identical result, slightly slower. Redis was
-   never holding the system up.
-4. Start **Autonomous virtual users** with a 35% abandon rate and watch abandoned seats
+   409s, zero red. Every invariant stays green.
+3. Run the nine **Scenarios**. Each drives the real endpoints and reads the gateway
+   ledger and invariant checks back afterwards; nothing is asserted from the browser.
+   `S8 Recovery & compensation` is the one to watch: one capture becomes a booking
+   without the client ever retrying, the other becomes a refund.
+4. Hit **Restore Redis shedder**, fire again. Identical correctness, different speed
+   and a different rejection code (503 "retry" instead of 409 "taken" — see F-16).
+5. Start **Autonomous virtual users** with a 35% abandon rate and watch abandoned seats
    free themselves when their deadline passes — with no sweeper running.
 
 ---
@@ -130,45 +136,69 @@ flight**; entering it extends the deadline to 10 minutes.
 | **Chain of responsibility** | `domain/pricing/` | Five ordered rules producing an itemised quote. Adding a loyalty discount touches one new file. |
 | **Ports & adapters** | `ports/` + `adapters/` | What makes `SHEDDER=noop` a one-line change and the domain testable with no infrastructure. |
 | **Value objects** | `money.ts`, `ids.ts` | `Money` in integer paise, never a float. Branded ids make `seatId`/`showId` mix-ups a compile error. |
-| **Saga + compensation** | `PayAndConfirmUseCase` | Charge happens with no DB transaction open; failure refunds and invariant I4 proves nothing is kept. |
+| **Saga + compensation** | `PaymentService` | The charge runs with no DB transaction open; an unconfirmable capture is compensated, and invariants I4/I8 prove no money is kept without a booking or a refund. |
 
 ---
 
-## The four invariants
+## Invariants, and what is merely in flight
 
 Checked live at `GET /api/lab/invariants`, and after **every** randomized run in the harness.
 
-| | Invariant |
+A violation means the books do not balance and will not fix themselves. In-flight work
+is a different thing and is reported separately — conflating the two was F-14.
+
+| | Invariant (must always be zero) |
 |---|---|
 | **I1** | No seat is claimed by more than one hold |
 | **I2** | Every booking has a `CONFIRMED` hold |
 | **I3** | No seat claim belongs to a released or expired hold (no leaked inventory) |
-| **I4** | No money KEPT without a booking (captured, not refunded, no booking) |
+| **I4** | No money is kept without a booking **and without a refund decision** |
 | **I5** | A confirmed booking is never refunded |
-| **I6** | Gateway and application agree on every captured amount |
+| **I6** | Gateway and application agree on every **recorded** captured amount |
 | **I7** | Refunds never exceed captures |
+| **I8** | Every recorded refund decision is carried out within the recovery window |
+| **I9** | Every payment reaches a definite outcome within the recovery window |
+
+| | In flight (expected; escalates via I8 / I9) |
+|---|---|
+| **P1** | Payments awaiting a definite outcome |
+| **P2** | Refunds decided, awaiting execution at the gateway |
+| **P3** | Gateway operations not yet settled |
 
 ---
 
 ## Results (measured, 2-core container)
 
 ```
-Unit tests (domain only, both databases STOPPED)          7/7 pass
-Integration, SHEDDER=redis                                8/8 pass
-Integration, SHEDDER=noop  (no Redis at all)              8/8 pass
-Invariant harness: 500 randomized concurrent runs
-  violations                                              0
-  double bookings                                         0
-  requests                                                4,092
-  latency                              p50 7.1ms · p95 20.1ms · p99 34.1ms
+./scripts/regression.sh                 # PostgreSQL-only (the default)
+SHEDDER=redis ./scripts/regression.sh   # with the optional shedder
 
-500 concurrent requests for ONE seat
-  with Redis shedder      1 winner · 499 × 409 · 0 errors · p50 435ms · p99 515ms
-  with NO Redis           1 winner · 499 × 409 · 0 errors · p50 578ms · p99 731ms
+20 suites, both configurations, all passing:
+
+  typecheck (src + tests)            unit 7/7 (databases STOPPED)
+  integration 8/8                    api surface 18/18
+  fundamentals 17/17                 transactional cutoff 6/6
+  bounded waiting 9/9                lock ordering: 200 req, 0 deadlocks
+  deadlock measurement               targeted checks 18/18 + resource pressure
+  clock semantics 3/3                D-suite 12/12
+  D-races 7/7                        missing scenarios 6/6   (D-8,9,10,21,24)
+  invariant classes 8/8              redis reality 7/7       (real redis-server kill)
+  hard kill 10/10 (SIGKILL)          restart durability 15/15
+  invariant harness: 300 randomized runs, 0 violations, 0 double bookings
+
+200 concurrent requests for ONE seat, through the browser
+  1 winner · 199 × 409 · 0 errors · p50 303ms · p99 452ms
+
+60 concurrent requests for ONE seat, backend
+  PostgreSQL-only   91ms   1 winner · 59 × 409
+  with shedder      71ms   1 winner · 59 × 503 retry      (~20–30%, variable)
 ```
 
-Reproduce: `npm run test:all`, then `SHEDDER=noop npm run test:integration`.
-The harness takes a seed — a failure prints the seed that reproduces it.
+All 26 Group D scenarios map to an executable test — the table is in
+`audit/ENGINEERING_AUDIT.md` §10.
+
+The harness takes a seed — a failure prints the seed that reproduces it. That is how
+F-17 was found: run 252 of 300 reported an inconsistency the final state did not have.
 
 The ~25% latency gain from the shedder only appeared after it was moved **in front of**
 the allocation query and pricing chain. Behind them it was architecturally pointless:
@@ -206,17 +236,62 @@ The integration test that asserted the removed behaviour was replaced by one ass
 stronger property: three different keys plus one request with no key, fired together,
 produce exactly one charge.
 
-### Database migration
+---
 
-The Group D change is **not backwards compatible**: it drops a table and adds a `NOT NULL`
-column to `seat_holds`. There is no incremental migration — this is a development project,
-so **reset the database**:
+## Data durability across restarts
+
+**Restarting preserves everything.** This was not always true: `schema.sql` used to open
+with nine `DROP TABLE` statements and `seed.ts` with a `TRUNCATE`, so every
+`docker compose up` silently destroyed the previous run's bookings.
+
+| command | effect |
+|---|---|
+| `docker compose up` / `npm run migrate` | idempotent and additive — nothing is lost |
+| `npm run seed` | no-op when a catalogue already exists |
+| `npm run db:reset -- --yes` | **destroys everything.** Refuses without `--yes` |
+| `npm run db:rebuild` | reset + migrate + seed, in one explicit step |
+
+A database created before Group D migrates **forward** rather than being dropped:
+`reservation_expires_at` is added nullable, backfilled from `expires_at`, then made
+`NOT NULL`; the payment-attempt columns are added with `IF NOT EXISTS`; the accidental
+`CASCADE` on `payment_attempts.hold_id` is replaced with `RESTRICT`; and the obsolete
+`idempotency_keys` table is dropped.
+
+Proven by `tests/audit/E-durability.mjs` — 15 checks covering a graceful restart, a
+re-run of the exact compose boot command, a `SIGKILL`, an unresolved payment recovered
+after a restart by a process that never saw the charge, and a scan proving no boot path
+executes a drop or a truncate.
+
+---
+
+## Running the tests
 
 ```bash
-npm run migrate && npm run seed     # drops and recreates everything
+./scripts/regression.sh                  # everything, PostgreSQL-only
+SHEDDER=redis ./scripts/regression.sh    # everything, with the optional shedder
+npm run typecheck                        # src AND tests
+npm run test:unit                        # domain only — works with both databases stopped
+npm run test:integration
+npm run test:invariants                  # randomized harness, seeded
+npm run test:ui                          # browser: Booking / Lab use-case parity
 ```
 
-`docker compose up` does this automatically on boot.
+Individual audit suites live in `tests/audit/` and each prints its own table:
+
+| file | covers |
+|---|---|
+| `P2-fundamentals.mjs` | business rules: seat caps, cutoffs, TTL validation |
+| `A-cutoff-transactional.ts` | the show-start cutoff under concurrency |
+| `B-bounded-waiting.mjs` | timeouts, 503 vs 409, pool saturation |
+| `C-ordering-api.mjs` | deterministic lock ordering |
+| `F13-clock-semantics.ts` | `clock_timestamp()` vs frozen `NOW()` |
+| `D-suite.mjs`, `D-races.ts` | the payment lifecycle and its races |
+| `D-hardkill.mjs` | `SIGKILL` recovery, with the kill itself asserted |
+| `G-missing-scenarios.mjs` | D-8, D-9, D-10, D-21, D-24 |
+| `F-invariant-classes.mjs` | violation vs in-flight, and the escalation |
+| `H-redis-reality.mjs` | a real `redis-server` kill, not an adapter swap |
+| `E-durability.mjs` | restart durability |
+| `I-api-surface.mjs` | every endpoint answers |
 
 ## API
 
@@ -226,10 +301,22 @@ npm run migrate && npm run seed     # drops and recreates everything
 | `GET` | `/api/shows/:id/seats?userId=` | Whole map, one query |
 | `GET` | `/api/shows/:id/stream` | SSE live updates |
 | `POST` | `/api/holds` | `{showId, userId, seatIds[]}` or `{quantity, preferContiguous}` |
+| `GET` | `/api/holds/:id` | Reservation, booking, attempts, and `recovery` when an outcome is still being worked out |
 | `DELETE` | `/api/holds/:id?userId=` | |
 | `POST` | `/api/holds/:id/pay` | `Idempotency-Key` optional (see above) |
-| `GET` | `/api/lab/invariants` \| `/stats` \| `/config` \| `/ledger` \| `/state-machine` | Lab (disable with `LAB_ENABLED=false`) |
-| `POST` | `/api/lab/config` \| `/reset` \| `/sweep` \| `/reconcile` | Chaos controls |
+| `GET` | `/api/lab/invariants?recoverySlaSeconds=` | Violations **and** in-flight states, separately |
+| `GET` | `/api/lab/stats?showId=` | Show-scoped inventory and money; process counters under `global` |
+| `GET` | `/api/lab/config` \| `/ledger` \| `/pg-settings` \| `/state-machine` | Lab (disable with `LAB_ENABLED=false`) |
+| `POST` | `/api/lab/config` \| `/reset` \| `/sweep` \| `/reconcile` \| `/expire-hold/:id` | Chaos controls |
+
+Status codes worth knowing:
+
+| code | meaning |
+|---|---|
+| `409 SEATS_UNAVAILABLE` | the seat really is claimed by someone else |
+| `503 SERVICE_BUSY` | **retry** — a lock/statement timeout, or the load shedder refusing admission. Never used to mean "taken" (F-16) |
+| `402 PAYMENT_FAILED` | a definitive decline; the reservation survives and may be retried |
+| `409 PAYMENT_IN_PROGRESS` | an attempt for this hold is unresolved; do not start another |
 
 ---
 
@@ -243,4 +330,17 @@ npm run migrate && npm run seed     # drops and recreates everything
 - **Redis pub/sub for SSE** — needed only beyond one app instance; `EventBus` is already
   the seam.
 - **Auth.** `userId` is a per-tab id so two browser windows behave as two people. A signed
-  session is the obvious next step; it changes no use case.
+  session is the obvious next step; it changes no use case. Ownership checks compare that
+  value and are **not** a security boundary.
+- **Multi-instance.** Correctness rests on database constraints that are indifferent to
+  how many processes run, but that is reasoning, not a measurement, and it is not claimed
+  as one. The lab and the harness run against a single backend.
+- **An end-to-end request deadline.** `lock_timeout` and `statement_timeout` bound
+  individual database operations; several bounded waits can still add up. No overall
+  bound is claimed.
+- **Deadlock freedom.** Sorting seat ids took the measured deadlock rate from 11/25 to
+  0/200, but the system does not claim to be deadlock-free. `40P01` and `40001` are
+  retried three times with jittered backoff; both the deadlock count and the
+  retry-exhaustion count are on the dashboard.
+
+Full list of accepted limitations: `audit/ENGINEERING_AUDIT.md` §10.

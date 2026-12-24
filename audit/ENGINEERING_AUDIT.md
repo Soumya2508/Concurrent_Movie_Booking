@@ -1,12 +1,15 @@
 # Engineering Audit — Concurrent Movie Booking
 
 One consolidated record. Every result below was produced by running code against real
-PostgreSQL 16 and Redis 7. Nothing has been fixed yet; the failing tests live in
-`tests/audit/` and stay there as regressions.
+PostgreSQL 16 and Redis 7. Each finding was reproduced by an executable test BEFORE it
+was fixed, and those tests stay in `tests/audit/` as regressions.
 
-**Status.** Rounds 1–2 complete. Groups A, B, C **and D** implemented and verified.
-Every confirmed finding (F-01 … F-13) is now resolved. Design record in
-`GROUP_D_DESIGN.md`; results below.
+**Status: complete.** Rounds 1–2, Groups A–D and the final verification phase are all
+implemented and verified. Every confirmed finding (**F-01 … F-17**) is resolved;
+accepted limitations are listed in §10. Design record in `GROUP_D_DESIGN.md`.
+
+Run everything with `./scripts/regression.sh` (and `SHEDDER=redis ./scripts/regression.sh`
+for the optional shedder). 20 suites, both configurations, all passing — §10.
 
 ---
 
@@ -25,6 +28,12 @@ Every confirmed finding (F-01 … F-13) is now resolved. Design record in
 | **F-11** | FK deletion policy was accidental rather than decided | P3 | **DECIDED** |
 | F-05 | Late payment after reallocation: inventory safe, money recovered only via reconciliation | — | Pass w/ caveat |
 | F-06 | `uniq_active_seat_claim` survives `HELD → CONFIRMED` | — | **Refuted (claim holds)** |
+| F-12 | A declined payment keeps the extended deadline | P2 | **FIXED** |
+| F-13 | Cutoff used frozen `NOW()` and ran before lock acquisition | P3 | **FIXED** |
+| **F-14** | In-flight refunds reported as hard invariant violations | **P2** | **FIXED** — §10 |
+| **F-15** | A lost refund response treated as a refund failure; money back, nothing recorded | **P1** | **FIXED** — §10 |
+| **F-16** | Load-shedder rejection reported a seat conflict that did not exist | **P2** | **FIXED** — §10 |
+| **F-17** | "Amount not recorded yet" read as "gateway and application disagree" | **P2** | **FIXED** — §10 |
 
 ---
 
@@ -97,7 +106,13 @@ unintentional by design. *Decision needed:* bookings should probably be `RESTRIC
 ## 3. Round 1 — adversarial scenarios
 
 ### F-01 (P1) — payment failure wedges the reservation
-`npx tsx tests/audit/T1-double-charge.ts`
+
+Originally reproduced by `tests/audit/T1-double-charge.ts`. That file has since been
+**deleted**: it instantiated `PayAndConfirmUseCase`, `ReconcilePaymentsUseCase` and the
+idempotency store, none of which survived Group D, so it could no longer run. The
+property it protected — one charge however the request is repeated — is now covered by
+D-6, D-7 and S7, which exercise the replacement design. Output below is the original
+reproduction, kept as the record of the defect:
 ```
 attempt 1 -> gateway charged ₹396.48, settle() failed
    idempotency row: DELETED (abandon)
@@ -480,3 +495,272 @@ and sixth instances in this audit:
    every test reaching for `shows[0]` silently booked against a show inside its cutoff.
    Fixed structurally: `bookableShowId()` picks a show at least an hour out, no test
    reaches for `shows[0]`, and fixture cleanup runs in `finally`.
+
+---
+
+## 10. Final verification phase
+
+Four requirements: prove restarts are non-destructive, prove every D-1..D-26 scenario
+is exercised, settle the Redis question, and finish the Simulation Lab. Four new
+defects surfaced while doing it.
+
+### F-14 (P2) — in-flight refunds reported as invariant violations
+
+I4 read `status='SUCCEEDED' AND refunded_at IS NULL AND no booking`. A compensated
+attempt is `SUCCEEDED` with `refund_required_at` set and `refunded_at` still null until
+the external refund completes — which is exactly the state a `SIGKILL` in D-19 leaves
+behind. Recoverable, bounded, in-flight work was reported as a hard violation.
+
+Reproduced by constructing the post-compensation / pre-refund state directly:
+
+```
+I4 violations=1  "No money is KEPT without a booking"
+>> a refund that is merely IN PROGRESS is reported as a violation
+```
+
+**Fixed** by splitting the check into two kinds, which is the distinction the dashboard
+was missing:
+
+| kind | meaning | examples |
+|---|---|---|
+| **invariant** | the books do not balance and will not fix themselves | I1–I9 |
+| **pending** | bounded work still in flight | P1 payments awaiting an outcome · P2 refunds decided, awaiting execution · P3 gateway operations not yet settled |
+
+I4 now fires only on money kept with **no refund decision recorded**. Two invariants
+were added so nothing can hide in `pending` indefinitely: **I8** (a recorded refund
+decision is carried out within the recovery window) and **I9** (a payment reaches a
+definite outcome within the recovery window). The window defaults to 120s and is
+overridable per request so tests can reach the escalation without waiting.
+
+### F-15 (P1) — a lost refund response was treated as a refund failure
+
+`executeRefund`'s catch block assumed the refund had not happened. The refund takes
+effect in the ledger *before* the response returns, so a lost response left the money
+already back with `refunded_at` never written. P2 never drained and I8 would eventually
+report a permanent inconsistency over money that had in fact been returned.
+
+This is the **same mistake** as the original "gateway `NOT_FOUND` means definitive
+failure" bug on the charge side: inferring an outcome from an exception rather than
+asking the gateway. The catch now re-reads gateway state and records completion when it
+reports `REFUNDED`, `VOIDED` or `DECLINED`.
+
+Found by writing D-10, one of the five scenarios that had never been exercised.
+
+### F-16 (P2) — a shed rejection reported a seat conflict that did not exist
+
+The load shedder threw `SeatsUnavailableError`, so an admission refusal was answered
+`409 SEATS_UNAVAILABLE`. The shedder is advisory and can reject a seat Postgres
+considers free; a stale key from an abandoned request does exactly that. Demonstrated
+with a planted key on a seat holding **zero** claims in the database:
+
+```
+whileKeyHeld=503 SERVICE_BUSY  dbClaims=0  afterExpiry=201
+```
+
+Telling a user "someone else has that seat" when nobody does is the same lie this
+project already refuses to tell during a lock wait (`errorMapper`, F-03). A shed
+rejection is now `503 SERVICE_BUSY` with `Retry-After`, carrying `shed: true`.
+
+**Accepted trade-off, stated plainly.** With the shedder enabled a loser is told "retry"
+rather than "taken", which is honest but less informative, and it invites a retry where
+a 409 would have ended the attempt. The shedder is off by default, so the default
+configuration always gives the truthful 409. Three integration tests encoded 409 as the
+only acceptable rejection and were updated to accept either.
+
+### F-17 (P2) — "not recorded yet" read as "the two systems disagree"
+
+Found by the randomized invariant harness, not by a hand-written test: run 252 of 300
+reported an I6 violation while the final state was entirely consistent.
+
+I6 compared `p.captured_paise IS DISTINCT FROM g.captured_paise`. `IS DISTINCT FROM`
+makes `NULL ≠ 28320`, so in the window between the gateway settling to `CHARGED` and
+the application writing the amount back, an attempt with nothing recorded yet read as a
+disagreement between gateway and application.
+
+```
+I6 violations=1  sample={"captured_paise":null,"gateway_paise":28320}
+P1 (payments awaiting outcome) = 1        <- the correct description of that state
+```
+
+**Fixed**: I6 compares only values the application has actually written. "Not written
+yet" is P1, escalated by I9 if it persists. F-8 in the regression pins the other half —
+an amount that genuinely differs is still caught.
+
+### Restart durability
+
+The boot path destroyed data. `db/schema.sql` opened with nine `DROP TABLE` statements
+and `seed.ts` with a `TRUNCATE`, so every `docker compose up` silently wiped the
+previous run's bookings, reservations, payment attempts and ledger rows.
+
+| before | after |
+|---|---|
+| `schema.sql` drops nine tables | idempotent `CREATE ... IF NOT EXISTS`, plus an additive forward migration for pre-Group-D databases |
+| `seed.ts` begins `TRUNCATE ... CASCADE` | no-op when a catalogue already exists |
+| destruction reachable from the boot command | only `npm run db:reset -- --yes`, which no boot path invokes |
+
+Proven by `tests/audit/E-durability.mjs` (15 checks): state survives a graceful
+restart, a re-run of the exact compose boot command, and a `SIGKILL`; an unresolved
+payment survives a kill and is resolved afterwards by a process that never saw the
+charge; `db:reset` refuses without `--yes`; and no boot file executes a drop or a
+truncate. E-6 scans **code with comments stripped** — the first version of that check
+matched its own explanatory prose.
+
+### Scenario coverage: D-1 to D-26
+
+The earlier report of "D-suite 12/12" counted tests in one file, not coverage of the
+26 specified scenarios. **Five were specified and never exercised.** They are now, and
+writing them was worthwhile: D-10 is what exposed F-15.
+
+| # | Scenario | Test | Result |
+|---|---|---|---|
+| D-1 | Lost response, hold valid | `D-suite` | net = price |
+| D-2 | Lost response, hold expired | `D-suite` | refunded, net 0 |
+| D-3 | Hard kill between charge and TX-C | `D-hardkill` | recovered, 1 charge |
+| D-4 | Decline then retry | `D-suite` | 2 attempts, 1 charge |
+| D-5 | Five repeated declines | `D-suite` | deadline unmoved |
+| D-6 | Concurrent pays, same hold | `D-suite` | 1 charge |
+| D-7 | Concurrent pays, different keys | `D-suite` | 1 charge |
+| **D-8** | **Reconciler racing an in-flight confirm** | **`G-missing-scenarios`** | **1 booking, 1 charge, 1 attempt** |
+| **D-9** | **Two (six) reconcilers concurrently** | **`G-missing-scenarios`** | **1 booking, 1 charge** |
+| **D-10** | **Refund takes effect, response lost** | **`G-missing-scenarios`** | **1 refund, net 0 — exposed F-15** |
+| D-11 | Gateway unavailable | `D-suite` | no charge, reservation intact |
+| D-12 | Late success after reallocation | `D-suite` | compensated |
+| D-13 | Decline after reservation deadline | `D-suite` | no confirmation |
+| D-14 | Worker pauses before charge | `D-races` | ≤ 1 charge |
+| D-15 | `NOT_FOUND`, original charge late | `D-suite`, `D-races` | exactly 1 charge |
+| D-16 | Old declined response during a newer attempt | `D-races` | 0 rows; newer untouched |
+| D-17 | Confirmation races the refund decision | `D-races` | exactly one of the two |
+| D-18 | Confirm wins, loser affects 0 rows | `D-races` | loser does not refund |
+| D-19 | Crash after `refund_required_at`, before refund | `D-hardkill` | refund completed, net 0 |
+| D-20 | Refund succeeds, response lost | `D-hardkill` | exactly 1 refund |
+| **D-21** | **Capture recovered before expiry** | **`G-missing-scenarios`** | **booked with ONE client call** |
+| D-22 | Reconciliation finds an unresolved refund | `D-hardkill` | refund completed |
+| D-23 | Reconciliation never creates an attempt | `D-suite` | count unchanged |
+| **D-24** | **Payment waits on a lock across expiry** | **`G-missing-scenarios`** | **compensated, never confirmed** |
+| D-25 | Gateway `PROCESSING` survives termination | `D-hardkill`, `D-races` | resolved after restart |
+| D-26 | Captured amount differs from the frozen price | `D-suite` | compensation, not confirmation |
+
+**Recovery requires no client retry** (D-21): the client makes exactly one HTTP call for
+the whole lifecycle, and the background reconciler books the seat. Asserted by counting
+the client's calls, not by inspection.
+
+### Two more tests that passed for the wrong reason
+
+That brings the count of harness defects in this project to eight. Both of these
+passed their assertions while never establishing the situation they claimed to test.
+
+1. **D-9 raced nothing.** With only `lostResponseRate` set, the HTTP worker recovered
+   the payment in-process before any reconciler ran, so six "concurrent reconcilers"
+   contended over an already-settled attempt. Fixed with a slow charge, and the premise
+   (`INITIATED=1 PROCESSING=1`) is now asserted before the race.
+2. **D-24 never reached the code it was about.** Locking `seat_holds` before the
+   transition produced a refusal with no charge at all — a correct outcome, but not the
+   post-capture decision the scenario exists to test. The money must be captured first
+   and the lock taken on the **attempt** row, which TX-C acquires before the hold. The
+   test now asserts `captured=1` and a real lock waiter before judging the outcome.
+
+The same mistake appeared a third time in the lab: scenario S8 reported "reconciliation
+confirmed it" when the request had in fact recovered itself, because the reconcile
+report showed `0 confirmed` and nothing checked. It now takes the gateway offline during
+the charge so the worker genuinely cannot resolve it.
+
+### Five routes deleted in silence
+
+An edit to `lab.ts` replaced a larger block than intended and removed `GET /config`,
+`POST /config`, `GET /pg-settings`, `POST /reset` and `GET /state-machine`. Nothing
+failed: the typechecker was clean, the backend started, the UI rendered. It had simply
+stopped being able to read its own configuration.
+
+Two guards were added. `tests/audit/I-api-surface.mjs` asks every endpoint the frontend
+and the suites depend on, and `tsconfig.tests.json` typechecks the tests — which
+immediately found `T1-double-charge.ts` still importing three classes deleted in Group D
+(it would have crashed if run) and four other stale type errors. The tests had never
+been typechecked, which is how that file rotted unseen.
+
+Typechecking does not catch a `.mjs` file, so the audit directory was also swept by
+running every file in it. `T3-T4-fixed.mjs` failed with
+`relation "idempotency_keys" does not exist` — it tested the semantics of the table
+Group D removed. Both it and `T1-double-charge.ts` were **deleted** rather than repaired:
+the properties they protected are now covered by D-6, D-7 and lab scenario S7 against
+the replacement design. `RecordingGateway.ts` went with them, having no remaining users.
+Three one-off scripts that still run and still measure something (`T2-deadlock.mjs` for
+the F-02 evidence, `D0-targeted-checks.mjs`, `D0b-recheck.mjs`) were added to
+`scripts/regression.sh` instead, so they cannot rot unnoticed either.
+
+### Redis: retained, off by default
+
+`SHEDDER` defaults to `noop`, and the Redis client is now constructed on first use, so
+a default process opens no connection at all. Verified against a **real** `redis-server`
+kill rather than an adapter swap — swapping to the no-op adapter is a configuration
+change made by a cooperative process, which proves nothing about losing Redis.
+
+| check | result |
+|---|---|
+| default config opens no Redis connection | `shedder=noop adapter=noop connectionOpened=false` |
+| Redis killed mid-flight | bookings continue, no invariant violated |
+| 40 racers, one seat, Redis dead | exactly 1 winner, 39 × 409, 0 × 5xx |
+| Redis restarted | shedder resumes, no intervention |
+| stale shed key | 503 + Retry-After, never a false 409 |
+| 60-way contention | Postgres-only 91ms vs shedder 71ms (≈20–30%, variable) |
+
+**Decision: keep it, opt-in.** It is ~90 lines, fails open on every path, and is
+provably removable. It earns its place as a demonstration that an advisory component
+can be removed without touching correctness — not as a performance requirement.
+
+### Final regression
+
+Both configurations, same results.
+
+| suite | checks | noop | redis |
+|---|---|---|---|
+| typecheck (src + tests) | — | PASS | PASS |
+| unit / domain (databases stopped) | 7 | PASS | PASS |
+| integration | 8 | PASS | PASS |
+| I api surface | 18 | PASS | PASS |
+| P2 fundamentals | 17 | PASS | PASS |
+| A transactional cutoff | 6 | PASS | PASS |
+| B bounded waiting | 9 | PASS | PASS |
+| C lock ordering | 200 req, 0 deadlocks | PASS | PASS |
+| T2 deadlock measurement | sorted vs reversed | PASS | PASS |
+| D0 targeted checks | 18 | PASS | PASS |
+| D0b resource pressure | pool saturation | PASS | PASS |
+| F13 clock semantics | 3 | PASS | PASS |
+| D suite | 12 | PASS | PASS |
+| D races | 7 | PASS | PASS |
+| G missing scenarios | 6 | PASS | PASS |
+| F invariant classes | 8 | PASS | PASS |
+| H redis reality | 7 | PASS | PASS |
+| invariant harness | 300 runs, 0 violations | PASS | PASS |
+| D hard kill (SIGKILL) | 10 | PASS | PASS |
+| E restart durability | 15 | PASS | PASS |
+| **20 suites** | | **all pass** | **all pass** |
+
+Plus `tests/ui/parity.py`: Normal Booking Mode and the Simulation Lab touch an
+identical set of booking endpoints (`POST /api/holds`, `POST /api/holds/:id/pay`,
+`GET /api/shows/:id/seats`), recorded from real browser traffic. The lab's only extra
+calls are `/api/lab/*` controls, none of which create or confirm a reservation.
+
+### Known limitations (accepted, not defects)
+
+1. **No end-to-end request deadline.** `lock_timeout` and `statement_timeout` bound
+   individual database operations, not a whole request. Several bounded waits can still
+   add up. Stated in §8 and not claimed otherwise anywhere.
+2. **Deadlocks are not eliminated, only handled.** Sorting seat ids removed the
+   measured deadlocks (11/25 → 0/200), but the system does not claim deadlock freedom.
+   `withRetry` retries `40P01` and `40001` three times with jittered backoff;
+   exhaustion is counted and surfaced, never hidden. The dashboard shows both counts.
+3. **The shedder trades information for throughput** (F-16): a shed loser is told
+   "retry", not "taken". Off by default.
+4. **Single process.** No multi-instance test. Correctness rests on database
+   constraints that are indifferent to process count, but that is reasoning, not a
+   measurement, and it is not claimed as one.
+5. **Simulated payment gateway.** It models durability, settlement delay, lost
+   responses and unavailability, but it is not a real payment integration and no real
+   money moves.
+6. **The lab and chaos endpoints are unauthenticated** and must not be exposed
+   publicly. Set `LAB_ENABLED=false` to remove the entire router.
+7. **No authentication.** `userId` is a client-supplied UUID. Ownership checks compare
+   that value; they are not a security boundary. Out of scope by instruction.
+8. **`POST /api/lab/expire-hold/:id`** exists so the browser can reach the compensation
+   path, because starting a payment deliberately extends the reservation deadline. It
+   is a lab control, inside the same router as the other chaos endpoints.

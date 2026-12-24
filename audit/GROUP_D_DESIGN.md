@@ -1,14 +1,20 @@
 # Group D — Payment Lifecycle & Recovery (revision 2)
 
-**Status: IMPLEMENTED and verified (2026-12-24).** Covers F-01, F-04, F-05, F-12.
-Results in `ENGINEERING_AUDIT.md` §9. This document is the design record; where the
-implementation differs it is noted inline.
+**Status: IMPLEMENTED and verified.** Covers F-01, F-04, F-05, F-12. Results in
+`ENGINEERING_AUDIT.md` §9; the final verification phase, including the four defects
+found afterwards (F-14 … F-17), is in §10. This document is the design record; where
+the implementation differs it is noted inline.
 
-Revision 2 addresses the review. The two central corrections — that `NOT_FOUND` is not a
+Revision 2 addresses the review. Its two central corrections — that `NOT_FOUND` is not a
 definitive failure, and that confirmation and compensation must be mutually exclusive —
-are **demonstrated by running prototypes**, not asserted:
-`tests/audit/D-gateway-cas-proto.mjs` (13/13) and
-`tests/audit/D-confirm-vs-refund-proto.mjs` (14/14).
+were first demonstrated by throwaway prototypes. Those prototypes have been **deleted**:
+both properties are now covered by permanent regressions (`D-15`, `D-16`, `D-17`, `D-18`
+in `tests/audit/D-races.ts`), and a design document should not point at files that no
+longer exist.
+
+**Scenario coverage.** All 26 scenarios below map to an executable test. Five of them
+(D-8, D-9, D-10, D-21, D-24) were specified here but never exercised until the final
+phase; the full mapping table is in `ENGINEERING_AUDIT.md` §10.
 
 Retained from revision 1: hold-based payment identity, independently persisted gateway
 effects, separate reservation and payment deadlines, the existing reconciliation worker,

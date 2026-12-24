@@ -15,7 +15,10 @@ export const config = {
     port: int(process.env.REDIS_PORT, 6379),
   },
   /** "redis" | "noop" — the whole suite must pass either way. */
-  shedder: (process.env.SHEDDER ?? 'redis') as 'redis' | 'noop',
+  // PostgreSQL-only is the DEFAULT. Correctness never depended on Redis, so the
+  // default configuration should not depend on it either. SHEDDER=redis opts in to the
+  // optional load-shedding adapter.
+  shedder: (process.env.SHEDDER ?? 'noop') as 'redis' | 'noop',
   holdTtlSeconds: int(process.env.HOLD_TTL_SECONDS, 120),
   paymentWindowSeconds: int(process.env.PAYMENT_WINDOW_SECONDS, 600),
   sweepIntervalMs: int(process.env.SWEEP_INTERVAL_MS, 60_000),

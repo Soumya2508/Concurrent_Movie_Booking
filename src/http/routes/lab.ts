@@ -6,6 +6,7 @@ import { RedisShedder, isRedisDown } from '../../adapters/redis/RedisShedder.js'
 import { NoopShedder } from '../../adapters/redis/NoopShedder.js';
 import { allowedFrom, HoldStatus } from '../../domain/holdStateMachine.js';
 import { PersistentGateway } from '../../adapters/payment/PersistentGateway.js';
+import { counters, resetCounters } from '../../infra/metrics.js';
 
 /**
  * Simulation Lab endpoints.
@@ -19,7 +20,7 @@ import { PersistentGateway } from '../../adapters/payment/PersistentGateway.js';
 export const labRouter = Router();
 
 /** The four global invariants, evaluated live. Every one must return zero rows. */
-const INVARIANTS: readonly { id: string; title: string; sql: string }[] = [
+const INVARIANTS: readonly { id: string; title: string; sql: string; parameterised?: boolean }[] = [
   {
     id: 'I1',
     title: 'No seat is claimed by more than one hold',
@@ -42,12 +43,22 @@ const INVARIANTS: readonly { id: string; title: string; sql: string }[] = [
   },
   {
     id: 'I4',
-    title: 'No money is KEPT without a booking (captured, not refunded, no booking)',
-    // A compensated attempt is SUCCEEDED with no booking BY DESIGN — the money went
-    // back. The violation is money still held with nothing to show for it.
-    sql: `SELECT p.id::text AS payment_id, p.hold_id::text
+    title: 'No money is kept without a booking and without a refund decision',
+    // F-14. This used to read `refunded_at IS NULL`, which flagged a refund that was
+    // merely IN PROGRESS. Between the compensation decision committing and the external
+    // refund completing, an attempt is SUCCEEDED with no booking and no refunded_at —
+    // correct, recoverable, in-flight state, reported as a hard violation. A SIGKILL in
+    // that window (D-19) put the dashboard in a red state while nothing was wrong.
+    //
+    // The real invariant is about money with NO plan to return it. Once
+    // refund_required_at is committed, the money is owed back and the outcome is
+    // guaranteed by the reconciler, so it belongs in `pending` — and if it stays there
+    // past the recovery window, I8 escalates it to a genuine violation.
+    sql: `SELECT p.id::text AS payment_id, p.hold_id::text, p.captured_paise
             FROM payment_attempts p LEFT JOIN bookings b ON b.hold_id = p.hold_id
-           WHERE p.status = 'SUCCEEDED' AND p.refunded_at IS NULL AND b.id IS NULL`,
+           WHERE p.status = 'SUCCEEDED'
+             AND p.refund_required_at IS NULL
+             AND b.id IS NULL`,
   },
   {
     id: 'I5',
@@ -59,9 +70,19 @@ const INVARIANTS: readonly { id: string; title: string; sql: string }[] = [
   {
     id: 'I6',
     title: 'Gateway and application agree on every captured amount',
+    // F-17. This used to say `IS DISTINCT FROM`, which makes NULL ≠ 28320 — so in the
+    // window between the gateway settling to CHARGED and the application writing the
+    // amount back, an attempt with nothing recorded yet read as a DISAGREEMENT. The
+    // randomized harness caught it: run 252 of 300 reported an I6 violation while the
+    // final state was perfectly consistent.
+    //
+    // Disagreement means two recorded numbers that differ. "Not written yet" is the
+    // in-flight state P1 already reports, and I9 escalates it if it persists.
     sql: `SELECT p.provider_ref, p.captured_paise, g.captured_paise AS gateway_paise
             FROM payment_attempts p JOIN gateway_ledger g ON g.provider_ref = p.provider_ref
-           WHERE g.state = 'CHARGED' AND p.captured_paise IS DISTINCT FROM g.captured_paise`,
+           WHERE g.state = 'CHARGED'
+             AND p.captured_paise IS NOT NULL
+             AND p.captured_paise <> g.captured_paise`,
   },
   {
     id: 'I7',
@@ -71,12 +92,74 @@ const INVARIANTS: readonly { id: string; title: string; sql: string }[] = [
                    COUNT(*) FILTER (WHERE state IN ('CHARGED','REFUNDED')) AS captures
               FROM gateway_ledger) x WHERE x.refunds > x.captures`,
   },
+  // ── The two below are the PERMANENT form of a transient state. A pending item is
+  // normal; a pending item that has outlived the recovery window is a real problem,
+  // because recovery is supposed to be bounded. $1 is the window in seconds.
+  {
+    id: 'I8',
+    title: 'Every recorded refund decision is carried out within the recovery window',
+    sql: `SELECT p.id::text AS payment_id, p.refund_reason,
+                 EXTRACT(EPOCH FROM clock_timestamp() - p.refund_required_at)::int AS pending_seconds
+            FROM payment_attempts p
+           WHERE p.refund_required_at IS NOT NULL AND p.refunded_at IS NULL
+             AND p.refund_required_at < clock_timestamp() - make_interval(secs => $1)`,
+    parameterised: true,
+  },
+  {
+    id: 'I9',
+    title: 'Every payment reaches a definite outcome within the recovery window',
+    sql: `SELECT p.id::text AS payment_id, p.provider_ref,
+                 EXTRACT(EPOCH FROM clock_timestamp() - p.created_at)::int AS unresolved_seconds
+            FROM payment_attempts p
+           WHERE p.status = 'INITIATED'
+             AND p.created_at < clock_timestamp() - make_interval(secs => $1)`,
+    parameterised: true,
+  },
 ];
 
-labRouter.get('/invariants', asyncRoute(async (_req, res) => {
+/**
+ * TRANSIENT STATES. Expected, bounded, in-flight work — never a violation.
+ *
+ * The distinction matters for reading the dashboard honestly: "a payment is being
+ * worked out" and "the books do not balance" look similar in a row count and are
+ * completely different conditions. Anything here that outlives the recovery window is
+ * escalated by I8/I9 above, so nothing can hide in this list indefinitely.
+ */
+const PENDING: readonly { id: string; title: string; sql: string }[] = [
+  {
+    id: 'P1',
+    title: 'Payments awaiting a definite outcome',
+    sql: `SELECT COUNT(*)::int AS count,
+                 COALESCE(MAX(EXTRACT(EPOCH FROM clock_timestamp() - created_at))::int, 0) AS oldest_seconds
+            FROM payment_attempts WHERE status = 'INITIATED'`,
+  },
+  {
+    id: 'P2',
+    title: 'Refunds decided, awaiting execution at the gateway',
+    sql: `SELECT COUNT(*)::int AS count,
+                 COALESCE(MAX(EXTRACT(EPOCH FROM clock_timestamp() - refund_required_at))::int, 0) AS oldest_seconds
+            FROM payment_attempts WHERE refund_required_at IS NOT NULL AND refunded_at IS NULL`,
+  },
+  {
+    id: 'P3',
+    title: 'Gateway operations not yet settled',
+    sql: `SELECT COUNT(*)::int AS count,
+                 COALESCE(MAX(EXTRACT(EPOCH FROM clock_timestamp() - created_at))::int, 0) AS oldest_seconds
+            FROM gateway_ledger WHERE state = 'PROCESSING'`,
+  },
+];
+
+/** How long recovery is allowed to take before a pending item becomes a violation. */
+const RECOVERY_SLA_SECONDS = Number(process.env.RECOVERY_SLA_SECONDS ?? 120);
+
+labRouter.get('/invariants', asyncRoute(async (req, res) => {
+  // Tests shorten the window to make "stuck" reachable without waiting two minutes.
+  const slaRaw = Number(req.query.recoverySlaSeconds);
+  const sla = Number.isFinite(slaRaw) && slaRaw >= 0 ? slaRaw : RECOVERY_SLA_SECONDS;
+
   const results = [];
   for (const inv of INVARIANTS) {
-    const r = await pool.query(inv.sql);
+    const r = inv.parameterised ? await pool.query(inv.sql, [sla]) : await pool.query(inv.sql);
     results.push({
       id: inv.id,
       title: inv.title,
@@ -85,47 +168,101 @@ labRouter.get('/invariants', asyncRoute(async (_req, res) => {
       sample: r.rows.slice(0, 5),
     });
   }
-  res.json({ allOk: results.every((r) => r.ok), results });
+
+  const pending = [];
+  for (const p of PENDING) {
+    const row = (await pool.query<{ count: number; oldest_seconds: number }>(p.sql)).rows[0]!;
+    pending.push({ id: p.id, title: p.title, count: row.count, oldestSeconds: row.oldest_seconds });
+  }
+
+  res.json({
+    // allOk covers HARD invariants only. In-flight work must not turn the board red.
+    allOk: results.every((r) => r.ok),
+    results,
+    pending,
+    pendingTotal: pending.reduce((n, p) => n + p.count, 0),
+    recoverySlaSeconds: sla,
+  });
 }));
 
 /** Live counts for the dashboard. */
-labRouter.get('/stats', asyncRoute(async (_req, res) => {
-  const q = await pool.query<{
-    seats: number; available: number; held: number; booked: number;
-    holds_active: number; bookings: number; payments_ok: number; payments_failed: number;
+/**
+ * Live counts for the dashboard.
+ *
+ * `?showId=` scopes the inventory and booking figures to ONE show; process counters
+ * (deadlocks, retries, shed rejections) are inherently global and are always reported
+ * under `global`, so the two can never be read as the same thing. The UI labels them
+ * separately for the same reason.
+ */
+labRouter.get('/stats', asyncRoute(async (req, res) => {
+  const showId = typeof req.query.showId === 'string' && req.query.showId ? req.query.showId : null;
+
+  const scoped = await pool.query<{
+    seats: number; held: number; booked: number; holds_active: number; bookings: number;
   }>(`
     SELECT
-      (SELECT COUNT(*)::int FROM seats) AS seats,
-      (SELECT COUNT(*)::int FROM seat_holds WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at > clock_timestamp()) AS holds_active,
-      (SELECT COUNT(*)::int FROM bookings) AS bookings,
-      (SELECT COUNT(*)::int FROM payment_attempts WHERE status='SUCCEEDED') AS payments_ok,
-      (SELECT COUNT(*)::int FROM payment_attempts WHERE status='FAILED') AS payments_failed,
-      (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id=i.hold_id
-         WHERE h.status='CONFIRMED') AS booked,
-      (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id=i.hold_id
-         WHERE h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > clock_timestamp()) AS held,
-      0 AS available`);
+      (SELECT COUNT(*)::int FROM seats WHERE $1::uuid IS NULL OR show_id = $1::uuid) AS seats,
+      (SELECT COUNT(*)::int FROM seat_holds
+         WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at > clock_timestamp()
+           AND ($1::uuid IS NULL OR show_id = $1::uuid)) AS holds_active,
+      (SELECT COUNT(*)::int FROM bookings b JOIN seat_holds h ON h.id = b.hold_id
+         WHERE $1::uuid IS NULL OR h.show_id = $1::uuid) AS bookings,
+      (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id = i.hold_id
+         WHERE h.status = 'CONFIRMED' AND ($1::uuid IS NULL OR i.show_id = $1::uuid)) AS booked,
+      (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id = i.hold_id
+         WHERE h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > clock_timestamp()
+           AND ($1::uuid IS NULL OR i.show_id = $1::uuid)) AS held`,
+    [showId]);
 
-  const row = q.rows[0]!;
+  // Payment and money figures, scoped the same way.
+  const pay = await pool.query<Record<string, string>>(`
+    SELECT
+      COUNT(*) FILTER (WHERE p.status='SUCCEEDED' AND p.refund_required_at IS NULL) AS succeeded,
+      COUNT(*) FILTER (WHERE p.status='FAILED')                                     AS failed,
+      COUNT(*) FILTER (WHERE p.status='INITIATED')                                  AS unresolved,
+      COUNT(*) FILTER (WHERE p.refund_required_at IS NOT NULL AND p.refunded_at IS NULL) AS refund_pending,
+      COUNT(*) FILTER (WHERE p.refunded_at IS NOT NULL)                             AS refunded,
+      COALESCE(SUM(p.captured_paise) FILTER (WHERE p.refunded_at IS NULL), 0)       AS net_paise
+      FROM payment_attempts p JOIN seat_holds h ON h.id = p.hold_id
+     WHERE $1::uuid IS NULL OR h.show_id = $1::uuid`, [showId]);
+
+  const s = scoped.rows[0]!;
+  const p = pay.rows[0]!;
+  const n = (k: string) => Number(p[k]);
+
   res.json({
-    seats: row.seats,
-    held: row.held,
-    booked: row.booked,
-    available: row.seats - row.held - row.booked,
-    activeHolds: row.holds_active,
-    bookings: row.bookings,
-    paymentsSucceeded: row.payments_ok,
-    paymentsFailed: row.payments_failed,
-    pool: {
-      waits: poolStats.waits,
-      avgWaitMs: poolStats.waits ? +(poolStats.totalWaitMs / poolStats.waits).toFixed(2) : 0,
-      maxWaitMs: poolStats.maxWaitMs,
-      size: pool.totalCount, idle: pool.idleCount, queued: pool.waitingCount,
+    scope: showId ? { kind: 'show', showId } : { kind: 'global' },
+    // ── inventory and bookings: scoped when showId is given ──
+    seats: s.seats,
+    held: s.held,
+    booked: s.booked,
+    available: s.seats - s.held - s.booked,
+    activeHolds: s.holds_active,
+    bookings: s.bookings,
+    payments: {
+      succeeded: n('succeeded'),
+      failed: n('failed'),
+      // In flight, NOT failures. The dashboard must not colour these red.
+      unresolved: n('unresolved'),
+      refundPending: n('refund_pending'),
+      refunded: n('refunded'),
+      netPaise: n('net_paise'),
+    },
+    // ── process-wide counters: never scoped, so never mistaken for show figures ──
+    global: {
+      ...counters,
+      shedder: container.shedder.name,
+      redisDown: isRedisDown(),
+      pool: {
+        waits: poolStats.waits,
+        avgWaitMs: poolStats.waits ? +(poolStats.totalWaitMs / poolStats.waits).toFixed(2) : 0,
+        maxWaitMs: poolStats.maxWaitMs,
+        size: pool.totalCount, idle: pool.idleCount, queued: pool.waitingCount,
+      },
     },
   });
 }));
 
-/** Current chaos configuration, for the control panel. */
 labRouter.get('/config', (_req, res) => {
   res.json({
     shedder: container.shedder.name,
@@ -146,6 +283,7 @@ labRouter.post('/config', asyncRoute(async (req, res) => {
   if (typeof body.failureRate === 'number')      f.declineRate = clamp(body.failureRate);
   if (typeof body.declineRate === 'number')      f.declineRate = clamp(body.declineRate);
   if (typeof body.lostResponseRate === 'number') f.lostResponseRate = clamp(body.lostResponseRate);
+  if (typeof body.refundLostResponseRate === 'number') f.refundLostResponseRate = clamp(body.refundLostResponseRate);
   if (typeof body.minLatencyMs === 'number')     f.minLatencyMs = Math.max(0, body.minLatencyMs);
   if (typeof body.maxLatencyMs === 'number')     f.maxLatencyMs = Math.max(0, body.maxLatencyMs);
   if (typeof body.gatewayUnavailable === 'boolean') f.unavailable = body.gatewayUnavailable;
@@ -174,6 +312,7 @@ labRouter.post('/reset', asyncRoute(async (_req, res) => {
   // rejection, not a correctness bug, but it makes a reset mean what it says.
   const flushed = await RedisShedder.flushAll();
   poolStats.waits = 0; poolStats.totalWaitMs = 0; poolStats.maxWaitMs = 0;
+  resetCounters();
   res.json({ ok: true, shedKeysFlushed: flushed });
 }));
 
@@ -189,6 +328,22 @@ labRouter.post('/reconcile', asyncRoute(async (req, res) => {
   const stale = req.query.staleAfterSeconds === undefined
     ? undefined : Number(req.query.staleAfterSeconds);
   res.json(await container.reconcile.execute(Number.isFinite(stale!) ? stale : undefined));
+}));
+
+/**
+ * Expire a reservation NOW, as an abandoned one would expire on its own.
+ *
+ * The lab needs this because starting a payment deliberately extends the active
+ * deadline by the payment window — a seat must not be cancelled under an in-flight
+ * charge — so a short ttlSeconds is not enough to reach the compensation path from a
+ * browser. The backend suites do the same thing with direct SQL.
+ */
+labRouter.post('/expire-hold/:holdId', asyncRoute(async (req, res) => {
+  const r = await pool.query(
+    `UPDATE seat_holds SET expires_at = clock_timestamp() - interval '1 second'
+      WHERE id = $1 RETURNING status::text`, [req.params.holdId]);
+  if (!r.rowCount) { res.status(404).json({ error: 'HOLD_NOT_FOUND' }); return; }
+  res.json({ ok: true, status: r.rows[0]!.status });
 }));
 
 /** Force the hygiene sweeper + payment reconciliation to run now. */

@@ -1,4 +1,5 @@
 import { PersistentGateway } from '../adapters/payment/PersistentGateway.js';
+import { bump } from '../infra/metrics.js';
 import type { PgPaymentRepository } from '../adapters/postgres/PgPaymentRepository.js';
 import type { PaymentService } from './PaymentService.js';
 
@@ -39,9 +40,14 @@ export class ReconcileUseCase {
       report.scanned++;
       try {
         const r = await this.payments.resolveExistingAttempt(attempt.id);
-        if (r.kind === 'CONFIRMED' || r.kind === 'ALREADY_CONFIRMED') report.confirmed++;
+        if (r.kind === 'CONFIRMED' || r.kind === 'ALREADY_CONFIRMED') {
+          report.confirmed++;
+          // Counted HERE: a payment finished by reconciliation rather than by the
+          // request that started it. This is the number that shows recovery working.
+          if (r.kind === 'CONFIRMED') bump('recoveredPayments');
+        }
         else if (r.kind === 'DECLINED') report.declined++;
-        else if (r.kind === 'COMPENSATED') report.compensated++;
+        else if (r.kind === 'COMPENSATED') { report.compensated++; bump('refundsExecuted'); }
         else report.stillPending++;
       } catch {
         report.stillPending++;   // PROCESSING or unreachable: preserved, retried next pass
