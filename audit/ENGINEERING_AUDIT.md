@@ -4,9 +4,9 @@ One consolidated record. Every result below was produced by running code against
 PostgreSQL 16 and Redis 7. Nothing has been fixed yet; the failing tests live in
 `tests/audit/` and stay there as regressions.
 
-**Status:** Rounds 1–2 complete. **Groups A, B and C remediated and verified.**
-Group D (payment lifecycle) design pending review — see `GROUP_D_DESIGN.md`.
-Post-acceptance checks 1–6 complete; two new findings (F-12, F-13) recorded below.
+**Status.** Rounds 1–2 complete. Groups A, B, C **and D** implemented and verified.
+Every confirmed finding (F-01 … F-13) is now resolved. Design record in
+`GROUP_D_DESIGN.md`; results below.
 
 ---
 
@@ -15,9 +15,9 @@ Post-acceptance checks 1–6 complete; two new findings (F-12, F-13) recorded be
 | ID | Finding | Severity | State |
 |---|---|---|---|
 | **F-07** | One request can hold an **entire auditorium** (seat-count cap bypass) | **P1** | **FIXED** |
-| F-01 | Payment failure wedges the reservation; retry impossible, customer refunded instead of booked | P1 | Group D |
+| F-01 | Payment failure wedges the reservation; retry impossible, customer refunded instead of booked | P1 | **FIXED (D)** |
 | F-03 | No `lock_timeout` / `statement_timeout` / `idle_in_transaction_session_timeout` | P1 | **FIXED** |
-| F-04 | `IN_PROGRESS` idempotency records stranded forever after a hard kill | P1 | Group D |
+| F-04 | `IN_PROGRESS` idempotency records stranded forever after a hard kill | P1 | **FIXED (D)** — table removed |
 | **F-08** | A show that already started/ended can still be booked | P1 | **FIXED** |
 | **F-09** | `ttlSeconds` unvalidated — 1-year holds accepted, `"abc"` returns HTTP 500 | P1 | **FIXED** |
 | F-02 | Multi-row INSERT deadlocks under reversed seat order (11/25 trials) | P2 | **FIXED** |
@@ -330,15 +330,153 @@ expires_at after decline : +580s  (status HELD)
 A user who triggers a decline converts a 20-second hold into a ten-minute one. Mild
 denial-of-inventory. Folded into Group D, where the deadline policy lives.
 
-### F-13 (P3, new) — cutoff evaluated against transaction start time
-`NOW()` is `transaction_timestamp()`, so a transaction that waits on a lock evaluates the
-booking cutoff against when it *began*. Bounded by `lock_timeout` (5 s). Irrelevant to the
-15-minute HOLD cutoff; means PAYMENT_START can be admitted up to ~5 s after a show begins.
-Fix if wanted: `clock_timestamp()` for cutoff comparisons only — expiry should keep `NOW()`,
-where a stable in-transaction clock is the safer choice.
+### F-13 (P3) — FIXED: cutoff clock semantics and check ordering
+Two defects in one. `NOW()` is `transaction_timestamp()`, so a transaction waiting on a lock
+evaluated the cutoff against when it *began*; and the check ran **before** the contended seat
+locks were acquired, so the show could cross its cutoff during the wait.
 
-### Not fixed, recorded deliberately
-**No overall request deadline.** Individual SQL waits are bounded, but a single request can
-still accumulate ~5 s pool acquisition plus ~5 s lock wait. Unrelated traffic was shown not
-to starve under full pool pressure, so this is a latency bound rather than an availability
-risk.
+Fix: the cutoff now uses `clock_timestamp()`, and is **re-validated after the seat claims are
+inserted** — i.e. after lock acquisition — so the decision reflects the moment the seats were
+actually secured.
+
+Expiry deliberately **keeps `NOW()`**. A transaction must not see a hold expire underneath it
+mid-flight, and the real guard against a stale actor is the `AND status = <from>` predicate
+plus the row lock on `seat_holds`, which serialises a confirm against a concurrent lazy
+expiry: whichever commits first wins and the other matches zero rows. The two clocks answer
+different questions — "has the show started in the real world?" versus "was this hold valid
+when I began?" — so they are deliberately different.
+
+Regression: `tests/audit/F13-clock-semantics.ts`. A hold is started while the show is open,
+blocks on an externally-held seat lock, the show crosses its cutoff during the wait, and the
+hold is correctly rejected with `SHOW_NOT_BOOKABLE` leaving zero claim rows. 3/3.
+
+### Not fixed, recorded accurately: no end-to-end request deadline
+Earlier wording in this document implied an overall bound of "5 s pool acquisition + 5 s lock
+wait". **That was wrong and is withdrawn.** Per-statement timeouts do not compose into a
+request bound:
+
+- pool acquisition ≤ 5 s, **per connection attempt**
+- each statement ≤ 15 s (`statement_timeout`), and a transaction runs several
+- `withRetry` makes up to **3 attempts** of a whole transaction on `40001`/`40P01`, with
+  backoff between them
+- the gateway call sits outside all of it with its own latency
+
+So the true worst case is the sum of those, not the maximum, and no single value bounds it.
+What *is* bounded: every individual database wait, and the retry count. What is not: the
+request as a whole. Measured behaviour under full pool pressure (40 blocked requests against
+a pool of 20) showed unrelated bookings still completing in ≤19 ms, so this is a tail-latency
+gap rather than an availability risk — but it is a gap, and an explicit end-to-end deadline
+is the correct fix if it ever matters.
+
+
+---
+
+## 9. Group D — payment lifecycle and recovery (implemented)
+
+Verified 2026-12-24 against PostgreSQL 16 + Redis 7. Full suite run with `SHEDDER=noop`
+first, then with Redis.
+
+### What was built
+
+**`idempotency_keys` was deleted.** It duplicated an answer the hold already gives, and
+that duplication *was* F-04: an `IN_PROGRESS` row cleared only by a `catch`, which never
+runs on `SIGKILL`. Removing the table makes the defect unreachable. Safety moved onto the
+resource — one winner of `HELD → PAYMENT_PENDING`, a partial unique index permitting at
+most one unresolved attempt per hold, and a `provider_ref` derived from the hold so the
+gateway deduplicates a repeat.
+
+**The gateway became recoverable.** Accepting a charge commits `planned_outcome` and
+`settle_at` in the same statement that creates the ledger row, so settlement is a pure
+function of the row and the clock. `settleDue()` completes any operation whose time has
+come, from any process. Nothing about an outcome lives in worker memory.
+
+**`NOT_FOUND` is no longer treated as failure.** It means *not submitted yet*. Either the
+same ref is resumed (the gateway deduplicates the original worker's late call), or the ref
+is `void`ed first — and only a `VOIDED` return licenses marking the attempt `FAILED`.
+`void` and `charge` are the same `ON CONFLICT DO NOTHING` insert, so exactly one can win a
+never-touched reference.
+
+**Confirmation and compensation are mutually exclusive**, decided in one transaction that
+locks the exact attempt. Zero rows from the confirm update is never read as "refund": the
+booking-exists check inside the lock distinguishes "someone else confirmed" from
+"reservation is dead". The compensation decision is committed *before* any external refund
+call, and `refunded_at` is written only after the gateway verifiably reports `REFUNDED`.
+
+**Captured amount is read from the gateway**, not from our own row, and compared against
+the frozen reservation price. A mismatch forces compensation.
+
+**Expiry semantics unified on `clock_timestamp()`.** Revision 1 of the design kept `NOW()`
+for expiry and contradicted its own deadline section. Every eligibility comparison now uses
+the wall clock, evaluated after the relevant locks.
+
+**Lock ordering**, reviewed across initiation, confirmation, decline, expiry and
+compensation: `payment_attempts → seat_holds → seat_hold_items → bookings`. Payment paths
+always take the attempt first; non-payment paths never touch `payment_attempts`, so the two
+families cannot form a cycle.
+
+### Results
+
+| Suite | SHEDDER=noop | SHEDDER=redis |
+|---|---|---|
+| Unit (domain, databases stopped) | 7/7 | 7/7 |
+| Integration | 8/8 | 8/8 |
+| Fundamentals (Group A) | 17/17 | 17/17 |
+| Transactional cutoff (Group A) | 6/6 | — |
+| Bounded waiting (Group B) | 9/9 | 9/9 |
+| Deterministic ordering (Group C) | 0 deadlocks / 200 requests | — |
+| F-13 clock semantics | 3/3 | — |
+| **D-suite (D-1 … D-26)** | **12/12** | **12/12** |
+| **D-races (real gateway)** | **7/7** | **7/7** |
+| **Hard kill (SIGKILL)** | **10/10** | — |
+| Invariant harness | 200 runs, 0 violations, p99 39.9 ms | 200 runs, 0 violations, p99 36.2 ms |
+
+Hard-kill evidence, with the kill *verified* before asserting recovery:
+
+```
+D-25  gateway PROCESSING is durable before the kill      processing=1
+D-3   the server is genuinely dead (kill verified)       health unreachable
+D-25  attempt stays unresolved across the kill           attempt=INITIATED
+D-3   interrupted charge settles without the original worker
+D-3   reconciler confirms the booking it paid for        bookings=1 net=28320
+        report={"scanned":1,"confirmed":1,"gatewaySettled":1}
+D-3   never charged twice                                charges=1 refunds=0
+D-19  reconciler completes the refund after restart      refunds=1 net=0
+D-20  repeat reconciliation does not double-refund       refunds=1
+```
+
+### Invariants extended
+
+I4 was wrong after Group D: a compensated attempt is `SUCCEEDED` with no booking *by
+design*. It now reads "money KEPT without a booking" (`refunded_at IS NULL`). Three added:
+
+- **I5** a confirmed booking is never refunded
+- **I6** gateway and application agree on every captured amount
+- **I7** refunds never exceed captures
+
+### Removed API semantics
+
+`KEY_REUSED_WITH_DIFFERENT_BODY` is gone, and the integration test asserting it was
+replaced by one asserting the stronger property: three different keys plus one request with
+no key, fired together, produce exactly one charge. Documented in README "Payment API
+semantics", together with the fact that a retry after a definitive decline is a new attempt
+rather than a replay.
+
+**Migration:** not backwards compatible (drops a table, adds a `NOT NULL` column). No
+incremental migration — a development database reset is required and `docker compose up`
+performs it on boot.
+
+### Test defects found during this work
+
+Two more, both of which produced confident wrong answers before being caught — the fifth
+and sixth instances in this audit:
+
+1. **The hard-kill test was not killing anything.** `spawn('npx', ['tsx', …])` creates a
+   process *tree*; killing the `npx` parent left the real server running, and it quietly
+   finished the booking itself. The result looked like successful recovery. Fixed by
+   spawning the binary directly, detached, killing the process group — and the test now
+   **asserts the server is unreachable** before asserting anything about recovery.
+2. **Fixture shows hijacked `shows[0]` again.** A crashed F-13 run left `Clock Probe` rows
+   behind; `listShows()` orders by `starts_at`, so a near-start fixture sorted first and
+   every test reaching for `shows[0]` silently booked against a show inside its cutoff.
+   Fixed structurally: `bookableShowId()` picks a show at least an hour out, no test
+   reaches for `shows[0]`, and fixture cleanup runs in `finally`.

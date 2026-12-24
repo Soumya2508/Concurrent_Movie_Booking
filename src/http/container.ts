@@ -3,17 +3,16 @@ import { PgShowRepository } from '../adapters/postgres/PgShowRepository.js';
 import { PgHoldRepository } from '../adapters/postgres/PgHoldRepository.js';
 import { PgBookingRepository } from '../adapters/postgres/PgBookingRepository.js';
 import { PgPaymentRepository } from '../adapters/postgres/PgPaymentRepository.js';
-import { PgIdempotencyStore } from '../adapters/postgres/PgIdempotencyStore.js';
 import { RedisShedder } from '../adapters/redis/RedisShedder.js';
 import { NoopShedder } from '../adapters/redis/NoopShedder.js';
-import { MockPaymentGateway } from '../adapters/payment/MockPaymentGateway.js';
+import { PersistentGateway } from '../adapters/payment/PersistentGateway.js';
 import { SystemClock } from '../adapters/clock/SystemClock.js';
 import { InMemoryEventBus } from '../adapters/events/InMemoryEventBus.js';
 import { HoldSeatsUseCase } from '../application/HoldSeatsUseCase.js';
 import { ReleaseHoldUseCase } from '../application/ReleaseHoldUseCase.js';
-import { PayAndConfirmUseCase } from '../application/PayAndConfirmUseCase.js';
+import { PaymentService } from '../application/PaymentService.js';
 import { GetSeatMapUseCase } from '../application/GetSeatMapUseCase.js';
-import { ReconcilePaymentsUseCase } from '../application/ReconcilePaymentsUseCase.js';
+import { ReconcileUseCase } from '../application/ReconcileUseCase.js';
 import type { SeatLockShedder } from '../ports/SeatLockShedder.js';
 
 /**
@@ -30,10 +29,9 @@ export class Container {
   readonly holds = new PgHoldRepository();
   readonly bookings = new PgBookingRepository();
   readonly payments = new PgPaymentRepository();
-  readonly idempotency = new PgIdempotencyStore();
   readonly clock = new SystemClock();
   readonly events = new InMemoryEventBus();
-  readonly gateway = new MockPaymentGateway();
+  readonly gateway = new PersistentGateway();
 
   /** Mutable so the demo can flip the shedder off at runtime and show nothing breaks. */
   shedder: SeatLockShedder = buildShedder();
@@ -50,13 +48,12 @@ export class Container {
   get releaseHold() {
     return new ReleaseHoldUseCase(this.holds, this.shedder, this.events);
   }
-  get payAndConfirm() {
-    return new PayAndConfirmUseCase(
-      this.holds, this.bookings, this.payments, this.idempotency,
-      this.gateway, this.clock, this.events, config.paymentWindowSeconds);
-  }
+  readonly paymentService = new PaymentService(
+    this.holds, this.bookings, this.payments, this.shows,
+    this.gateway, this.clock, this.events, config.paymentWindowSeconds);
+
   get seatMap()   { return new GetSeatMapUseCase(this.shows, this.clock); }
-  get reconcile() { return new ReconcilePaymentsUseCase(this.gateway); }
+  readonly reconcile = new ReconcileUseCase(this.payments, this.paymentService, this.gateway);
 }
 
 export const container = new Container();

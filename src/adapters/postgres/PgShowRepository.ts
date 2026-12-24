@@ -62,7 +62,7 @@ export class PgShowRepository implements ShowRepository {
                   JOIN seat_holds h ON h.id = i.hold_id
                  WHERE i.seat_id = s.id
                    AND (h.status = 'CONFIRMED'
-                        OR (h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > NOW())))
+                        OR (h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > clock_timestamp())))
         ORDER BY s.row_label, s.seat_number`,
       [showId],
     );
@@ -82,14 +82,14 @@ export class PgShowRepository implements ShowRepository {
       `SELECT s.id, s.row_label, s.seat_number, s.seat_class,
               h.id AS hold_id, h.status AS hold_status, h.user_id AS hold_user,
               CASE WHEN h.expires_at IS NULL THEN NULL
-                   ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (h.expires_at - NOW()))))::int
+                   ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (h.expires_at - clock_timestamp()))))::int
               END AS seconds_remaining
          FROM seats s
          LEFT JOIN seat_hold_items i ON i.seat_id = s.id
          LEFT JOIN seat_holds h
                 ON h.id = i.hold_id
                AND (h.status = 'CONFIRMED'
-                    OR (h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > NOW()))
+                    OR (h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > clock_timestamp()))
         WHERE s.show_id = $1
         ORDER BY s.row_label, s.seat_number`,
       [showId],

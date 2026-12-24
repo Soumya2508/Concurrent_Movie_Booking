@@ -9,7 +9,7 @@ const U=()=>crypto.randomUUID();
 // Mirror src/application/hashRequest.ts exactly.
 const hashRequest=(p)=>createHash('sha256').update(JSON.stringify(p,Object.keys(p).sort())).digest('hex').slice(0,32);
 
-const showId=(await j('GET','/api/shows')).b[0].id;
+const showId=(await j('GET','/api/shows')).b.find(s=>new Date(s.startsAt).getTime()>Date.now()+3600e3).id;
 
 console.log('=== TEST 4b (corrected) — stranded IN_PROGRESS, CORRECT request hash ===');
 {

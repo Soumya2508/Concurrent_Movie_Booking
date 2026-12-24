@@ -1,221 +1,366 @@
-# Group D — Payment Lifecycle & Recovery (proposed design, NOT implemented)
+# Group D — Payment Lifecycle & Recovery (revision 2)
 
-F-01, F-04, F-05 and the newly found F-12 are one problem: **the system has no stable
-identity for a logical payment, and cannot tell "definitely not charged" from "unknown".**
+**Status: IMPLEMENTED and verified (2026-12-24).** Covers F-01, F-04, F-05, F-12.
+Results in `ENGINEERING_AUDIT.md` §9. This document is the design record; where the
+implementation differs it is noted inline.
 
-The headline proposal is a **deletion**, not an addition: `idempotency_keys` goes away.
+Revision 2 addresses the review. The two central corrections — that `NOT_FOUND` is not a
+definitive failure, and that confirmation and compensation must be mutually exclusive —
+are **demonstrated by running prototypes**, not asserted:
+`tests/audit/D-gateway-cas-proto.mjs` (13/13) and
+`tests/audit/D-confirm-vs-refund-proto.mjs` (14/14).
+
+Retained from revision 1: hold-based payment identity, independently persisted gateway
+effects, separate reservation and payment deadlines, the existing reconciliation worker,
+and dropping `idempotency_keys`.
 
 ---
 
-## 1. Why the simplest design removes a table
+## 1. Gateway state machine
 
-`idempotency_keys` exists to answer "have I already done this request?". But the hold
-*already* answers that — it is the resource being paid for, it is durable, and it has a
-state machine. The extra table only duplicated that answer, and duplicating it is what
-created F-04: an `IN_PROGRESS` row cleared solely by a `catch` that never runs on `SIGKILL`.
+The previous design's fatal assumption was that an absent charge means no charge will
+happen. It only means **none has been submitted yet**. The gateway therefore needs an
+explicit way to close a reference, and that close must be atomic against a charge.
 
-Delete the table and F-04 cannot occur. What the HTTP key provided is replaced by three
-things that are enforced on the **resource** rather than on a client-supplied header:
+**Ledger row:** `(ref PRIMARY KEY, state, amount_paise, created_at, settled_at, refunded_at)`
 
-| Guarantee | Old mechanism | New mechanism |
+```
+          charge (CAS insert)                  settle
+  (none) ───────────────────────► PROCESSING ─────────► CHARGED ──refund──► REFUNDED
+     │                                 ▲                   │
+     │ void (CAS insert)               │ later duplicate   │ (refund only from CHARGED)
+     ▼                                 │ charge returns    │
+  VOIDED ◄── charge REFUSED            │ the current state └──► DECLINED (definitive)
+```
+
+| Operation | Semantics |
+|---|---|
+| `charge(ref, amt)` | `INSERT … ON CONFLICT DO NOTHING`. Winner owns the ref, performs the external effect, then `UPDATE … WHERE state='PROCESSING'`. A loser reads and returns the existing state — so a duplicate charge is deduplicated, and a charge on a `VOIDED` ref is **refused**. |
+| `void(ref)` | `INSERT … VOIDED … ON CONFLICT DO NOTHING`. Succeeds **only** on a ref the gateway has never seen. If a row exists it returns that state — so void cannot cancel a charge already in flight. |
+| `getStatus(ref)` | `NOT_FOUND \| PROCESSING \| CHARGED \| DECLINED \| VOIDED \| REFUNDED`, plus injectable `UNAVAILABLE`. |
+| `refund(ref)` | `UPDATE … SET state='REFUNDED' WHERE state='CHARGED'`. Idempotent; a second call matches zero rows and reads `REFUNDED`. |
+
+**Exactly one of charge and void can win a never-touched ref**, because both are the same
+`ON CONFLICT DO NOTHING` insert on the primary key. Measured with 20 concurrent racers:
+one ledger row, one unambiguous terminal state, customer charged 0 or 1 times — never more.
+
+### What each status licenses
+
+| Gateway says | Attempt may become | Reservation may be released? |
 |---|---|---|
-| Two concurrent pays → one charge | idempotency row race | `transition(HELD → PAYMENT_PENDING)` carries `AND status='HELD'`; one row, one winner |
-| Never a second charge while one is unresolved | *(none — this was the F-01 hole)* | partial unique index: at most one `INITIATED` attempt per hold |
-| Retry returns the original result | stored response JSON | the booking row itself |
-| Gateway charges at most once per attempt | *(none — fresh UUID each time)* | **deterministic `provider_ref`** |
+| `DECLINED` | `FAILED` | yes — definitive, no future charge possible |
+| `VOIDED` | `FAILED` | yes — we closed it; a later charge is refused |
+| `CHARGED` | `SUCCEEDED` | no — resolve via confirm or compensate |
+| `PROCESSING` | nothing | no — leave unresolved |
+| `NOT_FOUND` | **nothing** | **no** — see below |
+| `UNAVAILABLE` | nothing | no — leave unresolved |
 
-The `Idempotency-Key` header becomes optional and advisory. A client that forgets it is
-still safe, which the old design could not promise.
+**`NOT_FOUND` never justifies `FAILED`.** Two legal responses:
+
+- **Reservation still eligible → resume the same ref.** Call `charge(ref)` ourselves. If the
+  original worker later charges the same ref it is deduplicated. Verified: resume charges
+  once, the late duplicate returns `deduped=true`, total charged = one unit.
+- **Reservation no longer eligible → `void(ref)` first.** Only if void returns `VOIDED` may
+  the attempt become `FAILED`. If void returns `PROCESSING` or `CHARGED`, someone charged
+  after all: the attempt stays unresolved and is handled as a capture.
 
 ---
 
-## 2. Durable payment identity
+## 2. Confirmation and compensation are mutually exclusive
+
+Revision 1 decided confirmability *before* acting, which is a stale-decision race. The
+review also correctly caught that revision 1's TX-E only touched `refunded_at` while the
+prose claimed the refund path had consumed `INITIATED` — those contradicted each other.
+
+**Mechanism: one short transaction that locks the exact attempt row and takes one of two
+permanent decisions.** No leases, no fencing tokens.
+
+```
+BEGIN
+  SELECT * FROM payment_attempts WHERE id = $attempt FOR UPDATE   ← serialises both paths
+
+  if refund_required_at IS NOT NULL      → COMMIT, return ALREADY_REFUND_REQUIRED
+  if a booking exists for this hold      → COMMIT, return ALREADY_CONFIRMED   (never refund)
+  if attempt.amount <> hold.amount       → go to COMPENSATE                   (amount check)
+
+  UPDATE seat_holds SET status='CONFIRMED'
+   WHERE id=$hold AND status='PAYMENT_PENDING' AND expires_at > NOW()
+
+  if rowCount = 1:                        ── CONFIRM
+      UPDATE payment_attempts SET status='SUCCEEDED' WHERE id=$attempt AND status='INITIATED'
+      INSERT INTO bookings (...)
+      COMMIT
+  else:                                   ── COMPENSATE
+      UPDATE payment_attempts
+         SET status='SUCCEEDED', refund_required_at = clock_timestamp()
+       WHERE id=$attempt AND refund_required_at IS NULL
+      COMMIT
+END
+
+-- ONLY after the decision has committed:
+gateway.refund(ref)
+UPDATE payment_attempts SET refunded_at = clock_timestamp()
+ WHERE id=$attempt AND refunded_at IS NULL
+```
+
+Why each guard exists:
+
+- **`FOR UPDATE` on the attempt** is the whole mechanism. Two resolvers cannot be inside the
+  decision at once, so the choice is made once and is durable before any external call.
+- **`refund_required_at IS NOT NULL` → stop.** Compensation permanently forecloses confirmation.
+- **booking-exists check → stop, do not refund.** This is the review's point: zero rows from
+  the confirm update does *not* mean "refund". It may mean another worker already confirmed.
+  The check is inside the lock, so the answer cannot change under us.
+- **Amount check** against the frozen booking price; a mismatch forces compensation.
+
+Measured: 10 concurrent resolvers on one captured attempt → exactly 1 `CONFIRMED`,
+9 `ALREADY_CONFIRMED`, **0 chose refund**, 1 booking row. With the hold expired → exactly 1
+`REFUND_REQUIRED`, the other `ALREADY_REFUND_REQUIRED`, 0 bookings. Confirm-then-late-worker
+→ `ALREADY_CONFIRMED`, no refund flagged.
+
+This is **transaction-enforced**, not database-enforced. Recorded as such; a cross-table
+CHECK cannot express it.
+
+---
+
+## 3. Stale attempt operations
+
+Reservation status alone cannot say *which* attempt owns the `PAYMENT_PENDING` phase. The
+fix needs no new column, because `uniq_unresolved_attempt` already permits only one
+`INITIATED` attempt per hold: a superseded attempt is by definition no longer `INITIATED`.
+
+**Rule: mutate the attempt first, check `rowCount`, and abort before touching the
+reservation or the booking if it did not succeed.**
+
+```
+TX-D (decline):
+  UPDATE payment_attempts SET status='FAILED'
+   WHERE id=$attempt AND status='INITIATED'        ← an old attempt matches 0 rows here
+  if rowCount = 0 → ROLLBACK, re-read authoritative state, do nothing else
+  UPDATE seat_holds SET status='HELD', expires_at = reservation_expires_at
+   WHERE id=$hold AND status='PAYMENT_PENDING'
+```
+
+A delayed response from an older declined attempt therefore cannot move a newer attempt's
+reservation: it fails at the first statement and never reaches the second. Every
+conditional mutation in the payment path follows this order and checks `rowCount`.
+
+---
+
+## 4. Payment identity
 
 ```
 provider_ref = `pay_${holdId}_${attemptNo}`
 ```
 
-- Derived from the **hold**, not from a client header and not from `randomUUID()`.
-- `attemptNo` increments **only after a definitive decline**, so a retry of an *unresolved*
-  attempt reuses the same ref and the gateway dedupes it.
-- `UNIQUE(provider_ref)` already exists. Two requests computing the same `attemptNo`
-  collide on insert (`23505`) — one proceeds, one is told a payment is in flight.
-
-This is what fixes the real hole behind F-01: today `providerRef` is a fresh UUID per
-attempt, so the gateway has no key to dedupe on. Nothing double-charges only because the
-state machine wedges the hold first — protection by accident.
+Derived from the hold, never from a client header, never `randomUUID()`. `attemptNo`
+increments **only when the previous attempt is definitively incapable of producing a future
+charge** — i.e. gateway `DECLINED`, or `VOIDED` by us. Never on `NOT_FOUND`, `PROCESSING`
+or `UNAVAILABLE`.
 
 ---
 
-## 3. Schema changes (two columns, one index, one table dropped)
+## 5. Schema
 
 ```sql
 DROP TABLE idempotency_keys;
 
 ALTER TABLE payment_attempts
-  ADD COLUMN attempt_no  INT NOT NULL DEFAULT 1,
-  ADD COLUMN refunded_at TIMESTAMPTZ;          -- SUCCEEDED + refunded_at => compensated
+  ADD COLUMN attempt_no         INT NOT NULL DEFAULT 1,
+  ADD COLUMN refund_required_at TIMESTAMPTZ,
+  ADD COLUMN refunded_at        TIMESTAMPTZ,
+  ADD CONSTRAINT refund_order CHECK (refunded_at IS NULL OR refund_required_at IS NOT NULL);
 
--- At most ONE unresolved attempt per hold. This is the constraint that makes
--- "never issue an independent charge while the previous outcome is unresolved"
--- a database guarantee rather than an application convention.
 CREATE UNIQUE INDEX uniq_unresolved_attempt
     ON payment_attempts (hold_id) WHERE status = 'INITIATED';
 
-ALTER TABLE seat_holds
-  ADD COLUMN pre_payment_expires_at TIMESTAMPTZ;   -- F-12: restore on decline
+-- Reconciler work queue: unresolved charges and unresolved refunds.
+CREATE INDEX idx_attempts_unresolved ON payment_attempts (created_at)
+    WHERE status = 'INITIATED';
+CREATE INDEX idx_attempts_unrefunded ON payment_attempts (refund_required_at)
+    WHERE refund_required_at IS NOT NULL AND refunded_at IS NULL;
+
+-- F-12: the customer's own deadline, written once and never moved.
+ALTER TABLE seat_holds ADD COLUMN reservation_expires_at TIMESTAMPTZ;
+UPDATE seat_holds SET reservation_expires_at = expires_at
+ WHERE reservation_expires_at IS NULL;                       -- backfill
+ALTER TABLE seat_holds ALTER COLUMN reservation_expires_at SET NOT NULL;
 ```
 
-**Status model stays at three values.** No new enum: `INITIATED` (submitted, outcome
-unknown), `SUCCEEDED` (captured; `refunded_at` distinguishes held from compensated),
-`FAILED` (definitive decline). The eight outcomes the brief lists map onto
-`(status, refunded_at, gateway lookup)` without further columns.
+Attempt status stays at three values. `refund_required_at` and `refunded_at` express the
+compensation sub-states without a new enum:
+
+| Meaning | Representation |
+|---|---|
+| Not submitted | no attempt row |
+| Submitted, outcome unknown | `INITIATED` |
+| Definitive decline / voided | `FAILED` |
+| Captured, booking made | `SUCCEEDED`, both timestamps null |
+| Refund decided, not yet executed | `SUCCEEDED`, `refund_required_at` set |
+| Refund complete | `SUCCEEDED`, both set |
 
 ---
 
-## 4. Three lifecycles, kept separate
+## 6. Deadline policy (F-12)
 
 ```
-HTTP request   ──►  may time out, be retried, or vanish.   Carries NO authority.
-Reservation    ──►  HELD → PAYMENT_PENDING → CONFIRMED | HELD | EXPIRED | RELEASED
-Payment        ──►  INITIATED → SUCCEEDED [→ refunded] | FAILED
+on hold creation      reservation_expires_at := expires_at            (immutable thereafter)
+on payment start      expires_at := GREATEST(expires_at, clock_timestamp() + 600s)
+                      reservation_expires_at UNCHANGED
+on definitive failure expires_at := reservation_expires_at            ← restored
+on unknown outcome    expires_at UNCHANGED                            ← protection continues
+during reconciliation expires_at NEVER extended
 ```
-An HTTP timeout says nothing about the payment. A successful payment says nothing about
-the booking. A rolled-back booking transaction does not undo a charge.
+
+Repeated declines cannot accumulate: every restore writes the same immutable value. Ten
+declines leave the deadline exactly where one did. If that deadline has already passed, the
+restore sets a past value and the hold expires immediately — correct.
+
+Reservation eligibility is evaluated with `clock_timestamp()` **after** the relevant locks
+are acquired (the F-13 pattern, already shipped in Group C).
 
 ---
 
-## 5. Transaction boundaries
+## 7. Transaction boundaries
 
 ```
-  TX-A  READ      hold + its unresolved attempt (one query)            ── decide START or RESUME
-        ─────────────────────────────────────────────────────────────
-  TX-B  START     transition HELD → PAYMENT_PENDING
-                    pre_payment_expires_at := expires_at
-                    expires_at := GREATEST(expires_at, now + window)
-                  INSERT payment_attempts(ref, attempt_no, INITIATED)   ── 23505 ⇒ in flight
-        COMMIT
-        ─────────────────────────────────────────────────────────────
-        gateway.charge(ref)        ★ NO TRANSACTION OPEN, NO withRetry ★
-        ─────────────────────────────────────────────────────────────
-  TX-C  CAPTURE   UPDATE attempt → SUCCEEDED  WHERE ref=$1 AND status='INITIATED'
-                  transition PAYMENT_PENDING → CONFIRMED (requireUnexpired)
-                  INSERT booking
-        COMMIT                                      ── all three, or none
-        ─────────────────────────────────────────────────────────────
-  TX-D  DECLINE   UPDATE attempt → FAILED      WHERE ref=$1 AND status='INITIATED'
-                  transition PAYMENT_PENDING → HELD
-                    expires_at := pre_payment_expires_at     ── F-12
-        COMMIT
-        ─────────────────────────────────────────────────────────────
-        gateway.refund(ref)        ★ NO TRANSACTION OPEN ★
-  TX-E  COMPENSATE UPDATE attempt SET refunded_at=NOW() WHERE ref=$1 AND refunded_at IS NULL
+TX-A  READ       hold + its unresolved attempt                → decide START or RESUME
+      ────────────────────────────────────────────────────────────────────────────
+TX-B  START      HELD → PAYMENT_PENDING, extend expires_at only
+                 INSERT attempt(ref, attempt_no, INITIATED)     → 23505 ⇒ already in flight
+      COMMIT
+      ─── gateway.charge(ref)   ★ no transaction open, never inside withRetry ★ ───
+TX-C  RESOLVE    the single locked decision transaction of §2   → CONFIRM or REFUND_REQUIRED
+      ─── gateway.refund(ref)   ★ only after TX-C committed ★ ───
+TX-E  SETTLE     UPDATE attempt SET refunded_at WHERE refunded_at IS NULL
+      ────────────────────────────────────────────────────────────────────────────
+TX-D  DECLINE    attempt → FAILED (rowCount checked), then hold → HELD with deadline restored
 ```
 
-Every state write carries its expected-from predicate, so a late or duplicated writer
-affects zero rows instead of corrupting a newer state.
+`withRetry` wraps TX-B, TX-C, TX-D and TX-E — all pure SQL. It must never wrap `charge`,
+`void` or `refund`: it re-executes its callback, so a deadlock retry would replay an
+external effect.
 
 ---
 
-## 6. Recovery execution flow
+## 8. Reconciliation
 
-One function, `resolvePayment(holdId)`, used by **both** the HTTP path and the reconciler.
-Sharing it is what makes "two reconcilers racing a request" safe without leases.
+Runs on the **existing** `setInterval`. No new worker, no queue.
+
+- **Every 20 s**, not "older than the payment window". Recovering a captured payment must
+  happen *before* the reservation's protection lapses, so the customer gets the booking
+  they paid for rather than a refund.
+- Picks up two kinds of work:
+  1. attempts `INITIATED` older than ~10 s → `resolveExistingAttempt`
+  2. attempts with `refund_required_at` set and `refunded_at` null → retry the refund
+- **Never starts a new payment attempt.** It resolves existing ones only; `START` is
+  reachable solely from a client request.
+- **Never extends `expires_at`.**
+- `PROCESSING` and `UNAVAILABLE` leave state untouched and are retried next pass, so an
+  operation interrupted by process termination is picked up after restart.
+
+---
+
+## 9. Recovery flow
+
+One function, `resolveExistingAttempt(attemptId)`, shared by the HTTP path and the
+reconciler. Sharing it is what makes their races safe.
 
 ```
-resolvePayment(holdId):
-  booking exists?                      → return it                        (replay)
-  unresolved attempt?  ── no  ──────────► START  (TX-B → charge → TX-C/TX-D)
-                       └─ yes ──────────► RESUME:
-        ask gateway.getStatus(ref):
-          NOT_CHARGED   → TX-D (mark FAILED, hold back to HELD, deadline restored)
-          CHARGED       → hold still valid?  yes → TX-C  (confirm — F-01's lost booking)
-                                             no  → refund + TX-E  (F-05's compensation)
-          PROCESSING    → 409 PAYMENT_IN_PROGRESS, leave state untouched
-          UNAVAILABLE   → 503, leave state untouched; reconciler retries later
+booking exists for the hold?  → return it
+load attempt:
+  status FAILED              → nothing to do
+  status SUCCEEDED
+      refund_required_at set, refunded_at null → gateway.refund(ref); TX-E
+      otherwise                                → nothing to do
+  status INITIATED           → gateway.getStatus(ref):
+        CHARGED              → TX-C   (confirm or record refund-required)
+        DECLINED             → TX-D   (FAILED, deadline restored)
+        VOIDED               → TX-D
+        PROCESSING           → leave unresolved; retry next pass
+        UNAVAILABLE          → leave unresolved; retry next pass
+        NOT_FOUND            → reservation still eligible?
+                                 yes → charge(ref) again  (resume the SAME ref)
+                                 no  → void(ref):
+                                         VOIDED                → TX-D
+                                         CHARGED / PROCESSING  → treat as above
 ```
 
-**Crash coverage** — every window is resolved by the same path on the next touch:
+---
 
-| Process dies… | Durable state left behind | Resolution |
+## 10. Crash recovery
+
+| Process dies… | Durable state | Resolution |
 |---|---|---|
 | before TX-B | nothing | nothing to do |
-| after TX-B, before charge | attempt `INITIATED` | gateway says NOT_CHARGED → TX-D |
-| **after charge, before TX-C** | attempt `INITIATED` | gateway says CHARGED → TX-C or refund |
-| after TX-C, before HTTP response | booking exists | replay |
-| after refund, before TX-E | `refunded_at` null | refund is idempotent; TX-E re-runs |
+| after TX-B, before `charge` | attempt `INITIATED`, gateway `NOT_FOUND` | eligible → resume same ref; else void → `FAILED` |
+| **mid-charge** | gateway `PROCESSING` | left unresolved; settled on a later pass |
+| **after charge, before TX-C** | `INITIATED`, gateway `CHARGED` | TX-C confirms, or records refund-required |
+| after TX-C confirm | booking exists | replay returns it |
+| **after TX-C refund-required, before `refund`** | `refund_required_at` set | reconciler executes the refund |
+| after `refund`, before TX-E | gateway `REFUNDED`, `refunded_at` null | refund idempotent; TX-E re-runs |
 
-The F-04 stranding is gone because there is no `IN_PROGRESS` row to strand: the durable
-state is the attempt row, and an attempt row is always resolvable by asking the gateway.
-
----
-
-## 7. Why no leases, fences or extra workers
-
-Asked for explicitly, so stated explicitly. Stale writers are neutralised by **conditional
-updates on monotonic states**, not by ownership tokens:
-
-- `WHERE status='INITIATED'` — a stale settle after someone else resolved affects 0 rows.
-- `WHERE refunded_at IS NULL` — a duplicate refund records nothing twice.
-- `uniq_unresolved_attempt` — a stale START cannot open a second charge.
-- `gateway.getStatus` is a **read**, so two resolvers reach the same conclusion.
-
-A lease would add a clock dependency and a new failure mode (lease expiry mid-work) to
-solve a problem these predicates already solve. The reconciler stays a `setInterval` in the
-existing process — no new worker, no queue.
+No `IN_PROGRESS` row exists to strand, so F-04 cannot recur.
 
 ---
 
-## 8. Simulated gateway (persistent, independent)
+## 11. Changed API semantics (from dropping `idempotency_keys`)
 
-Built on `tests/audit/RecordingGateway.ts`, promoted to `src/adapters/payment/`:
+To be documented in the README:
 
-- Writes to its own table on its **own connection**, outside any booking transaction, so a
-  booking rollback cannot erase a charge.
-- `charge(ref, amount)` — **idempotent on `ref`**: a repeat returns the first outcome.
-- `getStatus(ref)` → `CHARGED | NOT_CHARGED | PROCESSING | UNAVAILABLE`.
-- `refund(ref)` — idempotent; refunding an unknown ref is a no-op.
-- Injectable: latency, decline rate, **lost response** (charge commits, call throws),
-  late success, duplicate callback, outage.
-- Survives backend restart, which is the whole point — the in-memory mock made crash
-  testing meaningless.
-
-**Modelled:** lost responses, ambiguous outcomes, outages, duplicates, crash recovery.
-**Not modelled:** real network partitions, provider-side reversals, settlement windows,
-multi-currency.
+- `Idempotency-Key` becomes **optional and advisory**. Safety no longer depends on it;
+  it is retained for request tracing only.
+- `409 KEY_REUSED_WITH_DIFFERENT_BODY` **no longer exists**.
+- Replay is by **resource**: re-posting a payment for a hold that is already booked returns
+  that booking.
+- **A retry after a definitive decline is a new payment attempt, not a replay.** It may
+  legitimately produce a different outcome. This is a deliberate departure from classic
+  HTTP idempotency semantics and must not be presented as preserving the original result.
+- One existing integration test asserts the removed behaviour and will be replaced by
+  D-7 (two different keys, one charge).
 
 ---
 
-## 9. Deterministic regression tests to be written
+## 12. Deterministic regression tests
 
-Each asserts the **gateway ledger** (net money), not local status.
+All assert the **gateway ledger** (exact charges, refunds, net), booking state, attempt
+state and inventory protection. Hard kill means `SIGKILL`.
+
+Carried over: D-1 lost response + hold valid → net = price · D-2 lost response + hold
+expired → net 0 · D-3 hard kill between charge and TX-C · D-4 decline then retry ·
+D-5 five repeated declines → deadline unmoved · D-6 concurrent pays same hold → 1 charge ·
+D-7 concurrent pays different keys → 1 charge · D-8 reconciler racing confirm ·
+D-9 two reconcilers · D-10 refund response lost · D-11 gateway unavailable ·
+D-12 late success after reallocation · D-13 decline after reservation deadline.
+
+Added from the review:
 
 | # | Scenario | Required outcome |
 |---|---|---|
-| D-1 | Charge succeeds, response lost, hold valid | resume confirms; 1 charge, 1 booking, net = price |
-| D-2 | Charge succeeds, response lost, hold expired | resume refunds; 1 charge, 1 refund, **net 0**, 0 bookings |
-| D-3 | **Hard kill** between charge and TX-C, then restart | reconciler resolves; net = price or 0, never 2 charges |
-| D-4 | Definitive decline, then legitimate retry | 2 attempts, 1 success, net = price, deadline restored |
-| D-5 | Two concurrent pays, same hold | 1 charge, 1 booking |
-| D-6 | Two concurrent pays, **different** idempotency keys | 1 charge (the index, not the header, enforces it) |
-| D-7 | Reconciler racing a live confirmation | exactly one resolution; no double charge, no double refund |
-| D-8 | Two reconcilers, same attempt | one resolution |
-| D-9 | Refund succeeds, response lost | idempotent; net 0, exactly 1 refund |
-| D-10 | Gateway unavailable during resume | state untouched, 503, later retry resolves |
-| D-11 | Decline restores pre-payment deadline (F-12) | `expires_at` back to its pre-payment value |
-| D-12 | Late success after seat reallocated (F-05) | other user keeps the seat; net 0 for the loser |
-
-Hard kill means `SIGKILL`, not a thrown exception.
+| D-14 | Worker pauses before `charge`; another worker recovers | net ≤ 1 charge; the paused worker's later call deduplicates or is refused |
+| D-15 | Gateway `NOT_FOUND`, original charge arrives late | exactly 1 charge total; no attempt marked FAILED on NOT_FOUND alone |
+| D-16 | Old declined attempt's response arrives during a newer attempt | 0 rows on the attempt update; newer reservation untouched |
+| D-17 | Confirmation races the refund decision | exactly one of CONFIRMED / REFUND_REQUIRED; never both |
+| D-18 | Confirm succeeds in one worker, another's update affects 0 rows | the loser reports already-confirmed and does **not** refund |
+| D-19 | Crash after `refund_required_at` commits, before `gateway.refund` | reconciler completes the refund; net 0 |
+| D-20 | Refund succeeds, response or local write lost | exactly 1 refund; net 0 |
+| D-21 | Reconciliation recovers a capture **before** reservation expiry | booking created without a client retry |
+| D-22 | Reconciliation finds an unresolved refund | refund completed |
+| D-23 | Reconciliation never creates a new attempt | attempt count unchanged across many passes |
+| D-24 | Payment transaction waits on a lock across reservation expiry | no confirmation of an expired reservation; compensation instead |
+| D-25 | Gateway `PROCESSING` survives backend termination | state preserved; resolved after restart |
+| D-26 | Captured amount differs from the frozen booking price | compensation, never confirmation |
 
 ---
 
-## 10. Open decisions for you
+## 13. Open decisions
 
-1. **Dropping `idempotency_keys`** — it deletes a table and eliminates F-04 structurally,
-   but removes same-key-different-body rejection and changes one passing test. I recommend
-   it: the guarantee moves from a header the client may omit onto the resource itself.
-2. **`PROCESSING` → 409 and let the client retry**, rather than blocking the request while
-   polling the gateway. Simpler, and no request is held open on an external system.
-3. **Payment window stays 10 min, now restored on decline.** Alternative is no extension at
-   all plus sweeper exclusion, but that protects a seat indefinitely if the gateway never
-   answers. I recommend keeping the bounded window.
+1. **Drop `idempotency_keys`** — eliminates F-04 structurally. Costs the semantics in §11.
+   **Recommended.**
+2. **`PROCESSING` → 409, client retries**; the reconciler resolves it regardless.
+   **Recommended** — no request pinned to an external system.
+3. **Keep the bounded 10-minute payment window**, with the reservation deadline restored on
+   definitive failure only. **Recommended.**
+4. **Add `void` to the gateway.** Not in revision 1; without it there is no way to make a
+   `NOT_FOUND` attempt definitively dead, and abandoning one is unsafe. **Recommended** —
+   it is one CAS insert and it is what a real provider's cancel operation does.

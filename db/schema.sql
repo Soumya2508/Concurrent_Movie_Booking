@@ -4,6 +4,7 @@
 -- ============================================================================
 
 DROP TABLE IF EXISTS payment_attempts    CASCADE;
+DROP TABLE IF EXISTS gateway_ledger      CASCADE;
 DROP TABLE IF EXISTS idempotency_keys    CASCADE;
 DROP TABLE IF EXISTS bookings            CASCADE;
 DROP TABLE IF EXISTS seat_hold_items     CASCADE;
@@ -44,8 +45,14 @@ CREATE TABLE seat_holds (
   status       hold_status NOT NULL DEFAULT 'HELD',
   amount_paise BIGINT NOT NULL CHECK (amount_paise >= 0),
   quote        JSONB,
+  -- The ACTIVE deadline. Extended while a payment is in flight, because a seat must
+  -- not be cancelled underneath an in-flight charge.
   expires_at   TIMESTAMPTZ NOT NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  -- F-12: the CUSTOMER's own deadline. Written once at creation and never moved, so a
+  -- definitive decline restores it rather than leaving the payment extension in place.
+  -- Repeated declines therefore cannot accumulate protection.
+  reservation_expires_at TIMESTAMPTZ NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX idx_holds_expiry ON seat_holds (expires_at)
   WHERE status IN ('HELD','PAYMENT_PENDING');
@@ -80,45 +87,76 @@ CREATE TABLE bookings (
 CREATE INDEX idx_bookings_user ON bookings (user_id);
 
 -- ============================================================================
---  Idempotency. NOTE: there is deliberately NO 'FAILED' status.
---  v1 recorded transient failures as terminal, so one Redis blip permanently
---  burned a request id and every correct retry was told ALREADY_PROCESSED.
---  Here a transient failure DELETES the IN_PROGRESS row; only COMPLETED sticks.
+--  NO idempotency_keys TABLE.
+--  It existed to answer "have I already done this request?", which the HOLD already
+--  answers: it is the resource being paid for, it is durable and it has a state
+--  machine. Duplicating that answer created F-04 — an IN_PROGRESS row cleared only
+--  by a catch block, which never runs on SIGKILL, stranding the key forever.
+--  Safety now comes from the resource instead of a client-supplied header:
+--    * one winner of HELD -> PAYMENT_PENDING  (AND status='HELD')
+--    * uniq_unresolved_attempt                (at most one unresolved charge)
+--    * deterministic provider_ref             (gateway deduplicates)
+--  See README "Payment API semantics" for what changed for clients.
 -- ============================================================================
-CREATE TABLE idempotency_keys (
-  key          TEXT PRIMARY KEY,
-  request_hash TEXT NOT NULL,
-  status       TEXT NOT NULL CHECK (status IN ('IN_PROGRESS','COMPLETED')),
-  response     JSONB,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
 
--- ============================================================================
---  FOREIGN KEY DELETION POLICY (F-11) — decided by what each record IS, not for
---  tidiness. Two categories:
---
---    TEMPORARY / DERIVED  -> CASCADE. Safe to vanish with their parent.
---      seat_hold_items -> seat_holds   (a claim has no meaning without its hold)
---      seat_hold_items -> seats
---      seats           -> shows
---      seat_holds      -> shows
---
---    HISTORICAL / FINANCIAL -> RESTRICT. Must NEVER vanish silently.
---      bookings         -> seat_holds  (a sold ticket is a record of a sale)
---      payment_attempts -> seat_holds  (money moved; deleting the evidence is worse
---                                       than being unable to delete the show)
---
---  Consequence, and it is intended: a show that has any booking or payment cannot be
---  deleted. Removing one requires an explicit decision about the financial records
---  first. payment_attempts was CASCADE and is now RESTRICT.
--- ============================================================================
 CREATE TABLE payment_attempts (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   hold_id      UUID NOT NULL REFERENCES seat_holds(id) ON DELETE RESTRICT,
-  provider_ref TEXT NOT NULL UNIQUE,   -- duplicate gateway callbacks collapse here
+  -- Deterministic: pay_<holdId>_<attempt_no>. Derived from the HOLD, never from a
+  -- client header and never randomUUID(), so the gateway can deduplicate a repeat.
+  provider_ref TEXT NOT NULL UNIQUE,
+  attempt_no   INT  NOT NULL DEFAULT 1,
   status       TEXT NOT NULL CHECK (status IN ('INITIATED','SUCCEEDED','FAILED')),
   amount_paise BIGINT NOT NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  settled_at   TIMESTAMPTZ
+  -- What the GATEWAY says it captured, read back from the ledger. Checked against the
+  -- frozen reservation amount before any booking is created.
+  captured_paise     BIGINT,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  settled_at         TIMESTAMPTZ,
+  -- Compensation is a DURABLE DECISION taken before the external refund call, and it
+  -- permanently forecloses confirmation of this attempt.
+  refund_required_at TIMESTAMPTZ,
+  refund_reason      TEXT,
+  refunded_at        TIMESTAMPTZ,
+  CONSTRAINT refund_order CHECK (refunded_at IS NULL OR refund_required_at IS NOT NULL)
 );
 CREATE INDEX idx_payments_hold ON payment_attempts (hold_id);
+
+-- At most ONE unresolved attempt per hold. This is what makes "never issue an
+-- independent charge while the previous outcome is unresolved" a database guarantee,
+-- and it is also what makes two DIFFERENT idempotency keys on one hold safe.
+CREATE UNIQUE INDEX uniq_unresolved_attempt
+    ON payment_attempts (hold_id) WHERE status = 'INITIATED';
+
+-- Reconciler work queues.
+CREATE INDEX idx_attempts_unresolved ON payment_attempts (created_at)
+    WHERE status = 'INITIATED';
+CREATE INDEX idx_attempts_unrefunded ON payment_attempts (refund_required_at)
+    WHERE refund_required_at IS NOT NULL AND refunded_at IS NULL;
+
+-- ============================================================================
+--  SIMULATED GATEWAY LEDGER
+--  Models an INDEPENDENT external system. Written on its own connection, outside
+--  every booking transaction, so a booking rollback can never erase a charge.
+--
+--  Recoverability (review issue 1): accepting a charge durably records the PLANNED
+--  OUTCOME and the time it becomes due. Settlement is therefore a pure function of
+--  the row plus the clock, and ANY later caller can complete it. No worker needs to
+--  survive a hard kill for an interrupted operation to resolve.
+--
+--      (none) --charge CAS--> PROCESSING --settle when due--> CHARGED | DECLINED
+--         |                                                      |
+--         +---void CAS---> VOIDED (charge refused)            refund--> REFUNDED
+-- ============================================================================
+CREATE TABLE gateway_ledger (
+  provider_ref    TEXT PRIMARY KEY,
+  state           TEXT NOT NULL CHECK (state IN ('PROCESSING','CHARGED','DECLINED','VOIDED','REFUNDED')),
+  amount_paise    BIGINT NOT NULL DEFAULT 0,
+  captured_paise  BIGINT,
+  planned_outcome TEXT CHECK (planned_outcome IN ('CHARGED','DECLINED')),
+  settle_at       TIMESTAMPTZ,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  settled_at      TIMESTAMPTZ,
+  refunded_at     TIMESTAMPTZ
+);
+CREATE INDEX idx_gw_due ON gateway_ledger (settle_at) WHERE state = 'PROCESSING';

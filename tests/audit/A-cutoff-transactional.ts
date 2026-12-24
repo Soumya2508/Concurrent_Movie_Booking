@@ -52,9 +52,10 @@ for (const [mins, label, shouldCreate] of [
   const { showId, seatId } = await mkShow(mins);
   const r = await tryHold(showId, seatId);
   check(label, shouldCreate ? r === 'created' : r === 'SHOW_NOT_BOOKABLE', `repo returned: ${r}`);
-  await pool.query(`DELETE FROM seat_hold_items WHERE show_id=$1`, [showId]);
-  await pool.query(`DELETE FROM seat_holds WHERE show_id=$1`, [showId]);
-  await pool.query(`DELETE FROM shows WHERE id=$1`, [showId]);
+  await pool.query(`DELETE FROM seat_hold_items WHERE show_id=$1`, [showId]).catch(() => {});
+  await pool.query(`DELETE FROM payment_attempts WHERE hold_id IN (SELECT id FROM seat_holds WHERE show_id=$1)`, [showId]).catch(() => {});
+  await pool.query(`DELETE FROM seat_holds WHERE show_id=$1`, [showId]).catch(() => {});
+  await pool.query(`DELETE FROM shows WHERE id=$1`, [showId]).catch(() => {});
 }
 
 console.log(`\n  ${pass} pass, ${fail} fail`);

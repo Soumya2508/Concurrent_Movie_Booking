@@ -19,7 +19,7 @@ function classFor(row: string): SeatClass {
   return SeatClass.REGULAR;
 }
 
-await pool.query('TRUNCATE payment_attempts, idempotency_keys, bookings, seat_hold_items, seat_holds, seats, shows CASCADE');
+await pool.query('TRUNCATE gateway_ledger, payment_attempts, bookings, seat_hold_items, seat_holds, seats, shows CASCADE');
 
 const now = new Date();
 for (const [idx, m] of MOVIES.entries()) {

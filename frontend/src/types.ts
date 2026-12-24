@@ -38,9 +38,16 @@ export interface Stats {
 
 export interface LabConfig {
   shedder: string; redisDown: boolean;
-  payment: { failureRate: number; minLatencyMs: number;
-             maxLatencyMs: number; duplicateCallbackRate: number };
+  payment: {
+    declineRate: number; minLatencyMs: number; maxLatencyMs: number;
+    /** Charge commits durably, then the call throws — the "unknown outcome" window. */
+    lostResponseRate: number;
+    unavailable: boolean;
+  };
 }
+
+/** Independent financial audit, straight from the gateway's own ledger. */
+export interface Ledger { charges: number; refunds: number; voided: number; netPaise: number; }
 
 /** One request in a burst, for the waterfall. */
 export interface BurstRow {

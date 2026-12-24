@@ -23,15 +23,15 @@ if(shown && shown.lock_timeout){
 
 console.log('\n2. A blocked hold fails in BOUNDED time, as 503 not 409');
 await j('POST','/api/lab/reset');
-const showId=(await j('GET','/api/shows')).b[0].id;
+const showId=(await j('GET','/api/shows')).b.find(s=>new Date(s.startsAt).getTime()>Date.now()+3600e3).id;
 const seats=(await j('GET',`/api/shows/${showId}/seats`)).b.filter(s=>s.state==='AVAILABLE');
 const seat=seats[0].id;
 
 // Hold the unique-index lock from outside the app and never commit.
 const blocker=new pg.Client(CFG); await blocker.connect();
 await blocker.query('BEGIN');
-const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at)
-  VALUES ($1,gen_random_uuid(),'HELD',100,NOW()+interval '300 seconds') RETURNING id`,[showId]);
+const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at,reservation_expires_at)
+  VALUES ($1,gen_random_uuid(),'HELD',100,clock_timestamp()+interval '300 s',clock_timestamp()+interval '300 s') RETURNING id`,[showId]);
 await blocker.query(`INSERT INTO seat_hold_items (hold_id,show_id,seat_id) VALUES ($1,$2,$3)`,
   [h.rows[0].id, showId, seat]);
 console.log('  (external transaction now holds the lock on that seat, uncommitted)');

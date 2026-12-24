@@ -13,8 +13,8 @@ const STMT = `INSERT INTO seat_hold_items (hold_id, show_id, seat_id)
               SELECT $1, $2, s FROM unnest($3::uuid[]) AS s`;
 
 const mkHold = async (c) => (await c.query(
-  `INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at)
-   VALUES ($1, gen_random_uuid(), 'HELD', 100, NOW()+interval '120 seconds') RETURNING id`,
+  `INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at,reservation_expires_at)
+   VALUES ($1, gen_random_uuid(), 'HELD', 100, clock_timestamp()+interval '120 s', clock_timestamp()+interval '120 s') RETURNING id`,
   [show.id])).rows[0].id;
 
 /** Both transactions HOLD their locks until BOTH inserts have settled.

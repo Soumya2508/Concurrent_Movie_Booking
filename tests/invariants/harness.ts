@@ -8,7 +8,7 @@
  *
  *   npx tsx tests/invariants/harness.ts [runs] [seed]
  */
-import { call, invariants, resetWorld, seats, setChaos, uuid, percentile } from '../helpers.ts';
+import { bookableShowId, call, invariants, resetWorld, seats, setChaos, uuid, percentile } from '../helpers.ts';
 
 /** mulberry32 — small, fast, deterministic. */
 function rng(seed: number) {
@@ -36,7 +36,8 @@ const tally: Record<string, number> = {};
 const bump = (k: string) => { tally[k] = (tally[k] ?? 0) + 1; };
 
 async function main() {
-  const showId = (await call<{ id: string }[]>('GET', '/api/shows')).body[0]!.id;
+  // Never shows[0] — see tests/helpers.ts bookableShowId().
+  const showId = await bookableShowId();
   const allSeats = await seats(showId);
 
   // Deliberately tiny seat pool: maximum contention per request.
@@ -58,10 +59,10 @@ async function main() {
     if (run % 10 === 1) {
       await resetWorld();
       await setChaos({
-        failureRate: +(rand() * 0.4).toFixed(2),
+        declineRate: +(rand() * 0.4).toFixed(2),
         minLatencyMs: 1,
         maxLatencyMs: 1 + Math.floor(rand() * 40),
-        duplicateCallbackRate: 0.1,
+        lostResponseRate: +(rand() * 0.2).toFixed(2),
       });
     }
 

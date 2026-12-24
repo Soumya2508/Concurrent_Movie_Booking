@@ -49,6 +49,12 @@ if (process.env.NODE_ENV !== 'test') {
     container.reconcile.execute().catch((e) => console.error('[reconcile]', e.message));
   }, config.sweepIntervalMs).unref();
 
+  // Payment reconciliation runs far more often than hygiene: a captured payment must
+  // be recovered BEFORE its reservation protection lapses, not after.
+  setInterval(() => {
+    container.reconcile.execute().catch((e) => console.error('[reconcile]', e.message));
+  }, config.reconcileIntervalMs).unref();
+
   app.listen(config.port, () => {
     console.log(`▶ listening on http://localhost:${config.port}  (shedder: ${container.shedder.name})`);
   });

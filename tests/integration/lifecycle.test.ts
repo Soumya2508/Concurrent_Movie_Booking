@@ -44,7 +44,7 @@ test('a CONFIRMED hold is never swept, even long after expires_at', async () => 
   const target = (await seats(showId)).find((s) => s.state === 'AVAILABLE')!;
   const userId = uuid();
 
-  await setChaos({ failureRate: 0, minLatencyMs: 1, maxLatencyMs: 5 });
+  await setChaos({ declineRate: 0, minLatencyMs: 1, maxLatencyMs: 5 });
   const hold = await call<{ holdId: string }>('POST', '/api/holds', {
     showId, userId, seatIds: [target.id], ttlSeconds: 1,
   });
@@ -77,14 +77,14 @@ test('REGRESSION (v1 bug): a failed payment must NOT poison the idempotency key'
   const key = `retry-${uuid()}`;
 
   // Force the gateway to fail.
-  await setChaos({ failureRate: 1, minLatencyMs: 1, maxLatencyMs: 5 });
+  await setChaos({ declineRate: 1, minLatencyMs: 1, maxLatencyMs: 5 });
   const failed = await call('POST', `/api/holds/${hold.body.holdId}/pay`,
     { userId }, { 'Idempotency-Key': key });
   assert.equal(failed.status, 402, 'payment should fail');
 
   // Now let it succeed and RETRY WITH THE SAME KEY. v1 answered
   // REQUEST_ALREADY_PROCESSED here, forever, while still holding the seat.
-  await setChaos({ failureRate: 0, minLatencyMs: 1, maxLatencyMs: 5 });
+  await setChaos({ declineRate: 0, minLatencyMs: 1, maxLatencyMs: 5 });
   const retried = await call<{ bookingId: string }>(
     'POST', `/api/holds/${hold.body.holdId}/pay`, { userId }, { 'Idempotency-Key': key });
 
@@ -95,27 +95,49 @@ test('REGRESSION (v1 bug): a failed payment must NOT poison the idempotency key'
   assert.ok(inv.allOk, 'no money kept without a booking');
 });
 
-test('idempotency key reused with a DIFFERENT body is rejected, not replayed', async () => {
+/**
+ * REPLACES: "idempotency key reused with a DIFFERENT body is rejected, not replayed".
+ *
+ * That test asserted behaviour of the `idempotency_keys` table, which Group D removed
+ * deliberately (see README "Payment API semantics" and audit F-04). The guarantee it
+ * protected — a client cannot cause two charges — is now enforced on the RESOURCE
+ * rather than on a client-supplied header, so this test asserts the stronger property:
+ * different keys, no key at all, and concurrent requests all yield exactly one charge.
+ */
+test('different idempotency keys on one hold still produce exactly ONE charge', async () => {
   await resetWorld();
   const showId = await firstShowId();
-  const free = (await seats(showId)).filter((s) => s.state === 'AVAILABLE');
-  const userA = uuid(); const userB = uuid();
-  await setChaos({ failureRate: 0, minLatencyMs: 1, maxLatencyMs: 5 });
+  const target = (await seats(showId)).find((s) => s.state === 'AVAILABLE')!;
+  const userId = uuid();
+  await setChaos({ declineRate: 0, minLatencyMs: 5, maxLatencyMs: 20, lostResponseRate: 0 });
 
-  const h1 = await call<{ holdId: string }>('POST', '/api/holds',
-    { showId, userId: userA, seatIds: [free[0]!.id] });
-  const h2 = await call<{ holdId: string }>('POST', '/api/holds',
-    { showId, userId: userB, seatIds: [free[1]!.id] });
+  const hold = await call<{ holdId: string }>('POST', '/api/holds', {
+    showId, userId, seatIds: [target.id],
+  });
+  assert.equal(hold.status, 201);
 
-  const key = `shared-${uuid()}`;
-  const ok = await call('POST', `/api/holds/${h1.body.holdId}/pay`,
-    { userId: userA }, { 'Idempotency-Key': key });
-  assert.equal(ok.status, 201);
+  // Three different keys, plus one request with no key at all, fired together.
+  const res = await Promise.all([
+    call('POST', `/api/holds/${hold.body.holdId}/pay`, { userId }, { 'Idempotency-Key': `a-${uuid()}` }),
+    call('POST', `/api/holds/${hold.body.holdId}/pay`, { userId }, { 'Idempotency-Key': `b-${uuid()}` }),
+    call('POST', `/api/holds/${hold.body.holdId}/pay`, { userId }, { 'Idempotency-Key': `c-${uuid()}` }),
+    call('POST', `/api/holds/${hold.body.holdId}/pay`, { userId }),
+  ]);
 
-  const mismatch = await call<{ error: string }>('POST', `/api/holds/${h2.body.holdId}/pay`,
-    { userId: userB }, { 'Idempotency-Key': key });
-  assert.equal(mismatch.status, 422);
-  assert.equal(mismatch.body.error, 'KEY_REUSED_WITH_DIFFERENT_BODY');
+  const { body: ledger } = await call<{ charges: number; refunds: number; netPaise: number }>(
+    'GET', '/api/lab/ledger');
+  const bookingIds = new Set(
+    res.map((r) => (r.body as { bookingId?: string })?.bookingId).filter(Boolean));
+
+  console.log(`\n  [4 pays, 3 distinct keys + 1 none] charges=${ledger.charges} ` +
+              `bookings=${bookingIds.size} statuses=${[...new Set(res.map((r) => r.status))].join('/')}`);
+
+  assert.equal(ledger.charges, 1, 'the gateway must record exactly one charge');
+  assert.equal(ledger.refunds, 0, 'nothing to compensate');
+  assert.equal(bookingIds.size, 1, 'exactly one booking');
+
+  const inv = await invariants();
+  assert.ok(inv.allOk, JSON.stringify(inv.results.filter((r) => !r.ok)));
 });
 
 test('a hold in PAYMENT_PENDING cannot be released out from under the charge', async () => {
@@ -125,7 +147,7 @@ test('a hold in PAYMENT_PENDING cannot be released out from under the charge', a
   const userId = uuid();
 
   // Slow charge, so the hold sits in PAYMENT_PENDING while we try to release it.
-  await setChaos({ failureRate: 0, minLatencyMs: 900, maxLatencyMs: 1000 });
+  await setChaos({ declineRate: 0, minLatencyMs: 900, maxLatencyMs: 1000 });
   const hold = await call<{ holdId: string }>('POST', '/api/holds', {
     showId, userId, seatIds: [target.id],
   });
@@ -140,7 +162,7 @@ test('a hold in PAYMENT_PENDING cannot be released out from under the charge', a
   const paid = await paying;
   assert.equal(paid.status, 201, 'the in-flight payment must still complete');
 
-  await setChaos({ failureRate: 0.2, minLatencyMs: 80, maxLatencyMs: 400 });
+  await setChaos({ declineRate: 0.2, minLatencyMs: 80, maxLatencyMs: 400 });
   const inv = await invariants();
   assert.ok(inv.allOk, JSON.stringify(inv.results.filter((r) => !r.ok)));
 });

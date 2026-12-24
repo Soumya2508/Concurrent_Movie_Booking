@@ -56,7 +56,7 @@ export class PgHoldRepository implements HoldRepository {
         WHERE id IN (
           SELECT h.id FROM seat_holds h
            WHERE h.status IN ('HELD','PAYMENT_PENDING')
-             AND h.expires_at <= NOW()
+             AND h.expires_at <= clock_timestamp()
              AND EXISTS (
                    SELECT 1 FROM seat_hold_items i
                     WHERE i.hold_id = h.id
@@ -77,11 +77,14 @@ export class PgHoldRepository implements HoldRepository {
     // that crosses its cutoff between the read and the write cannot slip through.
     // Zero rows means "not bookable", which the caller turns into a 422.
     const held = await tx.query<HoldRow>(
-      `INSERT INTO seat_holds (show_id, user_id, status, amount_paise, quote, expires_at)
-       SELECT s.id, $2, 'HELD', $3, $4::jsonb, NOW() + make_interval(secs => $5)
+      `INSERT INTO seat_holds (show_id, user_id, status, amount_paise, quote,
+                               expires_at, reservation_expires_at)
+       SELECT s.id, $2, 'HELD', $3, $4::jsonb,
+              clock_timestamp() + make_interval(secs => $5),
+              clock_timestamp() + make_interval(secs => $5)   -- immutable customer deadline
          FROM shows s
         WHERE s.id = $1
-          AND s.starts_at > NOW() + make_interval(mins => $6)
+          AND s.starts_at > clock_timestamp() + make_interval(mins => $6)
        RETURNING *, NULL::uuid[] AS seat_ids`,
       [input.showId, input.userId, input.amount.paise,
        JSON.stringify(input.quoteJson ?? null), input.ttlSeconds, input.cutoffMinutes],
@@ -114,6 +117,19 @@ export class PgHoldRepository implements HoldRepository {
       throw err;
     }
 
+    // ---- (d) RE-VALIDATE THE CUTOFF, NOW THAT THE SEAT LOCKS ARE HELD ------
+    // F-13. Step (b) evaluated the cutoff before this transaction contended for
+    // the seat locks. Waiting on those locks is bounded by lock_timeout (5s), so
+    // the show could cross its cutoff during the wait. Re-checking here — after
+    // acquisition, against clock_timestamp() rather than the frozen NOW() — means
+    // the decision reflects the moment the seats were actually secured.
+    const stillOpen = await tx.query(
+      `SELECT 1 FROM shows
+        WHERE id = $1 AND starts_at > clock_timestamp() + make_interval(mins => $2)`,
+      [input.showId, input.cutoffMinutes],
+    );
+    if (!stillOpen.rowCount) throw new ShowNotBookableError();
+
     return toHold({ ...held.rows[0]!, seat_ids: seatIds });
   }
 
@@ -124,6 +140,14 @@ export class PgHoldRepository implements HoldRepository {
   }
 
   /**
+   * CLOCK SEMANTICS (F-13, revised in Group D). EVERY eligibility comparison —
+   * the booking cutoff and reservation expiry alike — uses `clock_timestamp()`.
+   * `NOW()` is `transaction_timestamp()`, frozen at BEGIN, so a transaction that
+   * waited on a lock would judge eligibility against a stale reading and could
+   * confirm a reservation that lapsed during the wait. Revision 1 of the Group D
+   * design kept `NOW()` here and contradicted its own deadline section; this is
+   * that contradiction resolved in favour of the wall clock.
+   *
    * Atomic state transition. Two guards, both required:
    *   - assertTransition()  : the transition is legal per the domain table
    *   - AND status = $from  : nobody else moved it first (0 rows => lost the race)
@@ -137,9 +161,9 @@ export class PgHoldRepository implements HoldRepository {
     assertTransition(from, to);
 
     const expiryClause = opts.extendToSeconds
-      ? `, expires_at = GREATEST(expires_at, NOW() + make_interval(secs => ${Number(opts.extendToSeconds)}))`
+      ? `, expires_at = GREATEST(expires_at, clock_timestamp() + make_interval(secs => ${Number(opts.extendToSeconds)}))`
       : '';
-    const unexpiredClause = opts.requireUnexpired === false ? '' : ' AND expires_at > NOW()';
+    const unexpiredClause = opts.requireUnexpired === false ? '' : ' AND expires_at > clock_timestamp()';
 
     const res = await tx.query<HoldRow>(
       `UPDATE seat_holds
@@ -169,7 +193,7 @@ export class PgHoldRepository implements HoldRepository {
         `UPDATE seat_holds SET status = 'EXPIRED'
           WHERE id IN (
             SELECT id FROM seat_holds
-             WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at <= NOW()
+             WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at <= clock_timestamp()
              ORDER BY id
              FOR UPDATE SKIP LOCKED)
         RETURNING id`,
@@ -195,7 +219,7 @@ export class PgHoldRepository implements HoldRepository {
          LEFT JOIN seat_hold_items i ON i.hold_id = h.id
         WHERE h.show_id = $1 AND h.user_id = $2
           AND h.status IN ('HELD','PAYMENT_PENDING')
-          AND h.expires_at > NOW()
+          AND h.expires_at > clock_timestamp()
         GROUP BY h.id
         ORDER BY h.created_at DESC`,
       [showId, userId],

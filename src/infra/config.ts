@@ -19,6 +19,7 @@ export const config = {
   holdTtlSeconds: int(process.env.HOLD_TTL_SECONDS, 120),
   paymentWindowSeconds: int(process.env.PAYMENT_WINDOW_SECONDS, 600),
   sweepIntervalMs: int(process.env.SWEEP_INTERVAL_MS, 60_000),
+  reconcileIntervalMs: int(process.env.RECONCILE_INTERVAL_MS, 20_000),
 
   /**
    * GROUP B — bounded waiting. Postgres defaults every one of these to 0, meaning

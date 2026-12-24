@@ -63,26 +63,43 @@ holdsRouter.delete('/:holdId', asyncRoute(async (req, res) => {
 }));
 
 /**
- * POST /holds/:id/pay — the payment saga.
- * Requires an Idempotency-Key header; one is generated if absent so curl still works,
- * but a real client MUST send a stable key so retries are safe.
+ * POST /holds/:id/pay
+ *
+ * API CHANGE (Group D): `Idempotency-Key` is now OPTIONAL and advisory. Safety comes
+ * from the resource — the HELD -> PAYMENT_PENDING transition has one winner, at most one
+ * unresolved attempt may exist per hold, and the gateway reference is derived from the
+ * hold so a repeat is deduplicated. `KEY_REUSED_WITH_DIFFERENT_BODY` no longer exists.
+ * A retry AFTER a definitive decline is a NEW attempt, not a replay, and may legitimately
+ * produce a different outcome. See README "Payment API semantics".
  */
 holdsRouter.post('/:holdId/pay', asyncRoute(async (req, res) => {
   const holdId = asHoldId(requireUuid(req.params.holdId, 'holdId'));
-  const body = req.body ?? {};
-  const userId = asUserId(requireUuid(body.userId, 'userId'));
-  const key = String(req.header('Idempotency-Key') ?? `gen_${randomUUID()}`);
+  const userId = asUserId(requireUuid((req.body ?? {}).userId, 'userId'));
 
-  const { booking, replayed } = await container.payAndConfirm.execute(
-    holdId, userId, key, hashRequest({ holdId, userId }));
+  const r = await container.paymentService.pay(holdId, userId);
 
-  res.status(replayed ? 200 : 201).json({
-    bookingId: booking.id,
-    holdId: booking.holdId,
-    seatIds: booking.seatIds,
-    amountPaise: booking.amount.paise,
-    amount: booking.amount.toString(),
-    confirmedAt: booking.confirmedAt.toISOString(),
-    replayed,
-  });
+  switch (r.kind) {
+    case 'CONFIRMED':
+    case 'ALREADY_CONFIRMED': {
+      const b = r.booking;
+      res.status(r.kind === 'CONFIRMED' ? 201 : 200).json({
+        bookingId: b.id, holdId: b.holdId, seatIds: b.seatIds,
+        amountPaise: b.amount.paise, amount: b.amount.toString(),
+        confirmedAt: b.confirmedAt.toISOString(),
+        replayed: r.kind === 'ALREADY_CONFIRMED',
+      });
+      return;
+    }
+    case 'DECLINED':
+      res.status(402).json({ error: 'PAYMENT_FAILED', message: r.reason });
+      return;
+    case 'COMPENSATED':
+      res.status(409).json({ error: 'PAYMENT_COMPENSATED', message: r.reason });
+      return;
+    case 'REFUND_PENDING':
+      res.status(409).json({ error: 'REFUND_PENDING', message: r.reason });
+      return;
+    default:
+      res.status(409).json({ error: 'PAYMENT_UNRESOLVED', message: r.reason });
+  }
 }));

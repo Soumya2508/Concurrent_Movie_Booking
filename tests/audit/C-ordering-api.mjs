@@ -3,7 +3,7 @@ const B='http://localhost:3000';
 const j=async(m,p,b,h={})=>{const r=await fetch(B+p,{method:m,headers:{'content-type':'application/json',...h},body:b?JSON.stringify(b):undefined});const t=await r.text();let v=null;try{v=t?JSON.parse(t):null}catch{v=t}return{s:r.status,b:v}};
 const U=()=>crypto.randomUUID();
 await j('POST','/api/lab/config',{shedder:'noop'});   // remove shedding so every request reaches PG
-const showId=(await j('GET','/api/shows')).b[0].id;
+const showId=(await j('GET','/api/shows')).b.find(s=>new Date(s.startsAt).getTime()>Date.now()+3600e3).id;
 const tally={};
 const ROUNDS=40;
 for(let i=0;i<ROUNDS;i++){

@@ -5,6 +5,7 @@ import { asyncRoute } from '../errorMapper.js';
 import { RedisShedder, isRedisDown } from '../../adapters/redis/RedisShedder.js';
 import { NoopShedder } from '../../adapters/redis/NoopShedder.js';
 import { allowedFrom, HoldStatus } from '../../domain/holdStateMachine.js';
+import { PersistentGateway } from '../../adapters/payment/PersistentGateway.js';
 
 /**
  * Simulation Lab endpoints.
@@ -41,10 +42,34 @@ const INVARIANTS: readonly { id: string; title: string; sql: string }[] = [
   },
   {
     id: 'I4',
-    title: 'No successful payment without a booking (no money kept for nothing)',
+    title: 'No money is KEPT without a booking (captured, not refunded, no booking)',
+    // A compensated attempt is SUCCEEDED with no booking BY DESIGN — the money went
+    // back. The violation is money still held with nothing to show for it.
     sql: `SELECT p.id::text AS payment_id, p.hold_id::text
             FROM payment_attempts p LEFT JOIN bookings b ON b.hold_id = p.hold_id
-           WHERE p.status = 'SUCCEEDED' AND b.id IS NULL`,
+           WHERE p.status = 'SUCCEEDED' AND p.refunded_at IS NULL AND b.id IS NULL`,
+  },
+  {
+    id: 'I5',
+    title: 'A confirmed booking is never refunded',
+    sql: `SELECT b.id::text AS booking_id
+            FROM bookings b JOIN payment_attempts p ON p.hold_id = b.hold_id
+           WHERE p.refund_required_at IS NOT NULL`,
+  },
+  {
+    id: 'I6',
+    title: 'Gateway and application agree on every captured amount',
+    sql: `SELECT p.provider_ref, p.captured_paise, g.captured_paise AS gateway_paise
+            FROM payment_attempts p JOIN gateway_ledger g ON g.provider_ref = p.provider_ref
+           WHERE g.state = 'CHARGED' AND p.captured_paise IS DISTINCT FROM g.captured_paise`,
+  },
+  {
+    id: 'I7',
+    title: 'Refunds never exceed captures',
+    sql: `SELECT 1 FROM (
+            SELECT COUNT(*) FILTER (WHERE state='REFUNDED') AS refunds,
+                   COUNT(*) FILTER (WHERE state IN ('CHARGED','REFUNDED')) AS captures
+              FROM gateway_ledger) x WHERE x.refunds > x.captures`,
   },
 ];
 
@@ -71,14 +96,14 @@ labRouter.get('/stats', asyncRoute(async (_req, res) => {
   }>(`
     SELECT
       (SELECT COUNT(*)::int FROM seats) AS seats,
-      (SELECT COUNT(*)::int FROM seat_holds WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at > NOW()) AS holds_active,
+      (SELECT COUNT(*)::int FROM seat_holds WHERE status IN ('HELD','PAYMENT_PENDING') AND expires_at > clock_timestamp()) AS holds_active,
       (SELECT COUNT(*)::int FROM bookings) AS bookings,
       (SELECT COUNT(*)::int FROM payment_attempts WHERE status='SUCCEEDED') AS payments_ok,
       (SELECT COUNT(*)::int FROM payment_attempts WHERE status='FAILED') AS payments_failed,
       (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id=i.hold_id
          WHERE h.status='CONFIRMED') AS booked,
       (SELECT COUNT(*)::int FROM seat_hold_items i JOIN seat_holds h ON h.id=i.hold_id
-         WHERE h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > NOW()) AS held,
+         WHERE h.status IN ('HELD','PAYMENT_PENDING') AND h.expires_at > clock_timestamp()) AS held,
       0 AS available`);
 
   const row = q.rows[0]!;
@@ -105,7 +130,7 @@ labRouter.get('/config', (_req, res) => {
   res.json({
     shedder: container.shedder.name,
     redisDown: isRedisDown(),
-    payment: container.gateway.cfg,
+    payment: container.gateway.faults,
   });
 });
 
@@ -116,17 +141,16 @@ labRouter.post('/config', asyncRoute(async (req, res) => {
   if (body.shedder === 'noop')  container.shedder = new NoopShedder();
   if (body.shedder === 'redis') container.shedder = new RedisShedder();
 
-  const cfg = container.gateway.cfg;
-  if (typeof body.failureRate === 'number') {
-    cfg.failureRate = Math.min(1, Math.max(0, body.failureRate));
-  }
-  if (typeof body.minLatencyMs === 'number') cfg.minLatencyMs = Math.max(0, body.minLatencyMs);
-  if (typeof body.maxLatencyMs === 'number') cfg.maxLatencyMs = Math.max(0, body.maxLatencyMs);
-  if (typeof body.duplicateCallbackRate === 'number') {
-    cfg.duplicateCallbackRate = Math.min(1, Math.max(0, body.duplicateCallbackRate));
-  }
+  const f = container.gateway.faults;
+  const clamp = (v: number) => Math.min(1, Math.max(0, v));
+  if (typeof body.failureRate === 'number')      f.declineRate = clamp(body.failureRate);
+  if (typeof body.declineRate === 'number')      f.declineRate = clamp(body.declineRate);
+  if (typeof body.lostResponseRate === 'number') f.lostResponseRate = clamp(body.lostResponseRate);
+  if (typeof body.minLatencyMs === 'number')     f.minLatencyMs = Math.max(0, body.minLatencyMs);
+  if (typeof body.maxLatencyMs === 'number')     f.maxLatencyMs = Math.max(0, body.maxLatencyMs);
+  if (typeof body.gatewayUnavailable === 'boolean') f.unavailable = body.gatewayUnavailable;
 
-  res.json({ shedder: container.shedder.name, payment: cfg });
+  res.json({ shedder: container.shedder.name, payment: f });
 }));
 
 /** The timeouts actually in force on a POOLED connection (Group B evidence). */
@@ -144,13 +168,27 @@ labRouter.get('/state-machine', (_req, res) => {
 
 /** Reset the world between simulation runs. Demo convenience, clearly destructive. */
 labRouter.post('/reset', asyncRoute(async (_req, res) => {
-  await pool.query(`TRUNCATE payment_attempts, idempotency_keys, bookings, seat_hold_items, seat_holds CASCADE`);
+  await pool.query(`TRUNCATE gateway_ledger, payment_attempts, bookings, seat_hold_items, seat_holds CASCADE`);
   // The shedder holds short-TTL keys that outlive a truncate. Clearing Postgres
   // alone would leave stale keys rejecting seats that are in fact free — a false
   // rejection, not a correctness bug, but it makes a reset mean what it says.
   const flushed = await RedisShedder.flushAll();
   poolStats.waits = 0; poolStats.totalWaitMs = 0; poolStats.maxWaitMs = 0;
   res.json({ ok: true, shedKeysFlushed: flushed });
+}));
+
+/** Independent financial audit: exact charges, refunds and net from the gateway's
+ *  own ledger, never from the application's view of what it thinks happened. */
+labRouter.get('/ledger', asyncRoute(async (_req, res) => {
+  res.json(await PersistentGateway.ledger());
+}));
+
+/** Run payment reconciliation on demand (tests drive this instead of waiting 20s). */
+labRouter.post('/reconcile', asyncRoute(async (req, res) => {
+  // Tests pass staleAfterSeconds=0 rather than waiting out the production threshold.
+  const stale = req.query.staleAfterSeconds === undefined
+    ? undefined : Number(req.query.staleAfterSeconds);
+  res.json(await container.reconcile.execute(Number.isFinite(stale!) ? stale : undefined));
 }));
 
 /** Force the hygiene sweeper + payment reconciliation to run now. */

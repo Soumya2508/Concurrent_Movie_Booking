@@ -143,7 +143,10 @@ Checked live at `GET /api/lab/invariants`, and after **every** randomized run in
 | **I1** | No seat is claimed by more than one hold |
 | **I2** | Every booking has a `CONFIRMED` hold |
 | **I3** | No seat claim belongs to a released or expired hold (no leaked inventory) |
-| **I4** | No successful payment without a booking (no money kept for nothing) |
+| **I4** | No money KEPT without a booking (captured, not refunded, no booking) |
+| **I5** | A confirmed booking is never refunded |
+| **I6** | Gateway and application agree on every captured amount |
+| **I7** | Refunds never exceed captures |
 
 ---
 
@@ -173,6 +176,48 @@ measured p50 went 750 ms → 435 ms purely from reordering.
 
 ---
 
+## Payment API semantics (changed in Group D)
+
+`idempotency_keys` was **removed**. It existed to answer "have I already done this
+request?", which the hold already answers — and duplicating that answer created a defect
+where an `IN_PROGRESS` row was cleared only by a `catch` block, which never runs on
+`SIGKILL`, stranding the key permanently.
+
+Safety now comes from the **resource**, not from a client-supplied header:
+
+| Guarantee | Mechanism |
+|---|---|
+| Concurrent payments → one charge | `HELD → PAYMENT_PENDING` carries `AND status='HELD'`: one winner |
+| No second charge while one is unresolved | `uniq_unresolved_attempt` partial unique index |
+| A repeat never double-charges the gateway | `provider_ref = pay_<holdId>_<attemptNo>`, derived from the hold |
+| Retry returns the original result | the booking row |
+
+What changed for clients:
+
+- **`Idempotency-Key` is optional and advisory.** A client that omits it is still safe.
+- **`KEY_REUSED_WITH_DIFFERENT_BODY` no longer exists.**
+- **A retry after a definitive decline is a NEW attempt, not a replay.** It may
+  legitimately produce a different outcome. This is a deliberate departure from classic
+  HTTP idempotency and is not presented as preserving the original response.
+- New responses: `402 PAYMENT_FAILED`, `409 PAYMENT_IN_PROGRESS`, `409 REFUND_PENDING`,
+  `409 PAYMENT_COMPENSATED`, `503 GATEWAY_UNAVAILABLE`.
+
+The integration test that asserted the removed behaviour was replaced by one asserting the
+stronger property: three different keys plus one request with no key, fired together,
+produce exactly one charge.
+
+### Database migration
+
+The Group D change is **not backwards compatible**: it drops a table and adds a `NOT NULL`
+column to `seat_holds`. There is no incremental migration — this is a development project,
+so **reset the database**:
+
+```bash
+npm run migrate && npm run seed     # drops and recreates everything
+```
+
+`docker compose up` does this automatically on boot.
+
 ## API
 
 | Method | Path | Notes |
@@ -182,9 +227,9 @@ measured p50 went 750 ms → 435 ms purely from reordering.
 | `GET` | `/api/shows/:id/stream` | SSE live updates |
 | `POST` | `/api/holds` | `{showId, userId, seatIds[]}` or `{quantity, preferContiguous}` |
 | `DELETE` | `/api/holds/:id?userId=` | |
-| `POST` | `/api/holds/:id/pay` | Requires `Idempotency-Key` |
-| `GET` | `/api/lab/invariants` \| `/stats` \| `/config` \| `/state-machine` | Lab (disable with `LAB_ENABLED=false`) |
-| `POST` | `/api/lab/config` \| `/reset` \| `/sweep` | Chaos controls |
+| `POST` | `/api/holds/:id/pay` | `Idempotency-Key` optional (see above) |
+| `GET` | `/api/lab/invariants` \| `/stats` \| `/config` \| `/ledger` \| `/state-machine` | Lab (disable with `LAB_ENABLED=false`) |
+| `POST` | `/api/lab/config` \| `/reset` \| `/sweep` \| `/reconcile` | Chaos controls |
 
 ---
 

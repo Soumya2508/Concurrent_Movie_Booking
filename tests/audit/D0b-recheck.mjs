@@ -4,7 +4,7 @@ const B='http://localhost:3000';
 const j=async(m,p,b,h={})=>{const t0=Date.now();const r=await fetch(B+p,{method:m,headers:{'content-type':'application/json',...h},body:b?JSON.stringify(b):undefined});const tx=await r.text();let v=null;try{v=tx?JSON.parse(tx):null}catch{v=tx}return{s:r.status,b:v,ms:Date.now()-t0}};
 const U=()=>crypto.randomUUID(); const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const db=new pg.Client(CFG); await db.connect();
-const showId=(await j('GET','/api/shows')).b[0].id;
+const showId=(await j('GET','/api/shows')).b.find(s=>new Date(s.startsAt).getTime()>Date.now()+3600e3).id;
 const freeSeats=async()=>(await j('GET',`/api/shows/${showId}/seats`)).b.filter(s=>s.state==='AVAILABLE');
 
 console.log('\nWHY CHECK 5 FAILED — does a DECLINED payment keep the extended deadline?');
@@ -56,8 +56,8 @@ console.log('\nCHECK 3 (corrected) — pool GENUINELY exhausted (blockers > pool
   const s=await freeSeats();
   const blocker=new pg.Client(CFG); await blocker.connect();
   await blocker.query('BEGIN');
-  const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at)
-    VALUES ($1,gen_random_uuid(),'HELD',100,NOW()+interval '300 s') RETURNING id`,[showId]);
+  const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at,reservation_expires_at)
+    VALUES ($1,gen_random_uuid(),'HELD',100,clock_timestamp()+interval '300 s',clock_timestamp()+interval '300 s') RETURNING id`,[showId]);
   await blocker.query(`INSERT INTO seat_hold_items (hold_id,show_id,seat_id) VALUES ($1,$2,$3)`,
     [h.rows[0].id, showId, s[0].id]);
 

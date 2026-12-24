@@ -7,7 +7,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let pass=0,fail=0,warn=0;
 const check=(n,ok,d)=>{console.log(`  ${ok===true?'PASS':ok==='warn'?'WARN':'FAIL'}  ${n.padEnd(56)} ${d}`); ok===true?pass++:ok==='warn'?warn++:fail++;};
 const db=new pg.Client(CFG); await db.connect();
-const showId=(await j('GET','/api/shows')).b[0].id;
+const showId=(await j('GET','/api/shows')).b.find(s=>new Date(s.startsAt).getTime()>Date.now()+3600e3).id;
 const freeSeats=async()=>(await j('GET',`/api/shows/${showId}/seats`)).b.filter(s=>s.state==='AVAILABLE');
 
 // ───────────────────────── CHECK 1 ─────────────────────────
@@ -76,8 +76,8 @@ console.log('\nCHECK 3 — pool exhaustion: many blocked connections + unrelated
   const BLOCKERS=12;
   const blocker=new pg.Client(CFG); await blocker.connect();
   await blocker.query('BEGIN');
-  const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at)
-    VALUES ($1,gen_random_uuid(),'HELD',100,NOW()+interval '300 s') RETURNING id`,[showId]);
+  const h=await blocker.query(`INSERT INTO seat_holds (show_id,user_id,status,amount_paise,expires_at,reservation_expires_at)
+    VALUES ($1,gen_random_uuid(),'HELD',100,clock_timestamp()+interval '300 s',clock_timestamp()+interval '300 s') RETURNING id`,[showId]);
   // block ONE contended seat
   await blocker.query(`INSERT INTO seat_hold_items (hold_id,show_id,seat_id) VALUES ($1,$2,$3)`,
     [h.rows[0].id, showId, s[0].id]);

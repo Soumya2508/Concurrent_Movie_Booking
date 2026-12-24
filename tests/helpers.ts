@@ -27,10 +27,22 @@ export const percentile = (xs: number[], p: number): number => {
   return +(s[Math.min(s.length - 1, Math.floor(s.length * p))]!).toFixed(1);
 };
 
-export async function firstShowId(): Promise<string> {
-  const { body } = await call<{ id: string }[]>('GET', '/api/shows');
-  return body[0]!.id;
+/**
+ * Pick a show that is comfortably inside its booking window.
+ *
+ * NEVER use shows[0]: `listShows()` orders by `starts_at`, so a past-dated or
+ * near-start fixture show created by another test sorts FIRST and silently becomes
+ * the show under test. That has now caused two rounds of false results.
+ */
+export async function bookableShowId(): Promise<string> {
+  const { body } = await call<{ id: string; startsAt: string }[]>('GET', '/api/shows');
+  const safe = body.find((s) => new Date(s.startsAt).getTime() > Date.now() + 60 * 60_000);
+  if (!safe) throw new Error('no show is comfortably bookable; seed the database');
+  return safe.id;
 }
+
+/** @deprecated use bookableShowId(); kept so older tests keep compiling. */
+export const firstShowId = bookableShowId;
 
 export async function seats(showId: string) {
   const { body } = await call<{ id: string; label: string; state: string }[]>(
